@@ -26,8 +26,8 @@ const lato = Lato({
 });
 
 export const metadata: Metadata = {
-  title: "Alvion | Robinhood Chain CLOB Perpetuals",
-  description: "Institutional perpetual trading on Robinhood Chain Arbitrum L2",
+  title: "Alvion | Perpetuals on Ink",
+  description: "Perpetual trading with settlement on Ink",
 };
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {

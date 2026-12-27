@@ -3,42 +3,78 @@ pragma solidity ^0.8.24;
 
 /**
  * @title IAlvionVault
- * @notice Option A: Hybrid CLOB + Single USDC Vault on Avalanche C-Chain
- * @dev Enhanced with Percolator-inspired architecture:
- *      1. Junior PnL & Isolated Market Risk Domains
- *      2. Solvency Invariant Frame Checks
- *      3. Automated Vault Market Maker Integration
+ * @notice Up or down trades with up to 1000x leverage against one USDC vault, on Ink.
+ * @dev Units: USDC amounts, USD sizes and prices all use 6 decimals. $45,000.50 is 45_000_500_000.
  */
 interface IAlvionVault {
     struct Position {
         uint256 id;
+        // These five share one storage slot
         address trader;
-        bytes32 market; // e.g. "AVAX", "BTC", "ETH"
         bool isLong;
-        uint256 marginUsdc; // USDC collateral (6 decimals)
-        uint256 leverage; // 1x to 100x
-        uint256 sizeUsd; // marginUsdc * leverage
-        uint256 entryPrice; // 18 decimals (Oracle Px +/- dynamic spread)
-        uint256 openTimestamp; // block.timestamp when opened
         bool isOpen;
+        uint16 leverage;
+        uint64 entryTime; // The second whose price the trade opens at
+        bytes32 market; // e.g. "BTC"
+        uint256 marginUsdc; // The trader's stake: the most they can lose
+        uint256 sizeUsd; // marginUsdc * leverage
+        uint256 entryPrice; // 0 until setEntryPrice
+        // These two share one storage slot
+        uint64 exitTime; // The second whose price it closes at. 0 until its trader asks to close
+        uint128 fallbackPrice; // For forceClose: the vault's newest price at that moment. 0 if the trade had none itself
     }
 
-    struct MarketState {
-        uint256 longOpenInterestUsd;
-        uint256 shortOpenInterestUsd;
-        uint256 maxOpenInterestUsd;
-        uint256 baseSpreadBps; // e.g. 5 bps = 0.05%
-        uint256 maxLeverage; // up to 100x
-        bool isActive;
+    struct Market {
+        bool isActive; // New trades allowed. Closing and liquidating always are
+        bytes32 feedId; // Whose prices this market uses
+        uint256 maxLeverage; // Up to MAX_LEVERAGE. 0 means the market doesn't exist
+        uint256 maxMarginUsdc; // The largest stake for one trade
+        uint256 maxNetPayoutUsdc; // New trades stop once traders have won this much more than they lost here
+        int256 netPayoutUsdc; // What traders have won (+) or lost (-) here, all trades together
+        uint128 lastPrice; // The newest price this vault has seen, and the second it is from
+        uint64 lastPriceAt;
     }
 
-    // Percolator-inspired: Source-Domain Risk Isolation
-    struct MarketDomain {
-        uint256 isolatedInsuranceUsdc; // Dedicated domain risk reserve
-        uint256 maxRealizablePnlCap;   // Upper bound on net trader profits from this market
-        int256 currentRealizedPnl;     // Running net realized profit/loss
-        uint256 epochStartTimestamp;
-    }
+    // Access
+    error OnlyOwner();
+    error OnlySequencer();
+    error Unauthorized();
+    error ZeroAddress();
+    error Reentrancy();
+
+    // Signed requests
+    error InvalidSignature();
+    error TooEarly(); // Signed for a time far ahead, or force-closed too soon
+    error RequestExpired(); // Waited longer than MAX_DELAY
+    error OrderAlreadyUsed();
+    error CloseNotRequested();
+
+    // Trades and limits
+    error UnknownMarket();
+    error MarketInactive();
+    error InvalidLeverage();
+    error InvalidMargin(); // Below MIN_MARGIN_USDC or above the market's largest stake
+    error InvalidLimit();
+    error PayoutLimitReached(); // Traders won too much in this market. The owner has to look at it
+    error VaultFull(); // The vault can't set aside this trade's largest possible win
+    error PositionNotOpen();
+    error AlreadyPriced();
+    error NotPricedYet(); // setEntryPrice comes first
+    error PositionHealthy();
+    error MaxProfitNotReached();
+
+    // Prices
+    error UnsupportedFeed(); // Its reports would have another layout than Report
+    error PriceFeedFixed(); // A market keeps the feed it was created with
+    error WrongReport(); // For another coin or another moment
+    error OraclePriceUnavailable();
+
+    // Money
+    error UsdcTransferFailed();
+    error DepositTooSmall();
+    error InvalidShares();
+    error LiquidityInUse(); // Set aside for the open trades' largest possible wins
+    error SolvencyInvariantViolated();
 
     event PositionOpened(
         uint256 indexed positionId,
@@ -47,65 +83,61 @@ interface IAlvionVault {
         bool isLong,
         uint256 marginUsdc,
         uint256 leverage,
-        uint256 entryPrice
+        uint256 sizeUsd,
+        uint256 entryTime
     );
 
-    event PositionClosed(
-        uint256 indexed positionId,
-        address indexed trader,
-        int256 netPnlUsdc,
-        uint256 exitPrice
-    );
+    event PositionPriced(uint256 indexed positionId, address indexed trader, uint256 entryPrice);
 
-    event JuniorPnlCapped(
-        bytes32 indexed market,
-        address indexed trader,
-        uint256 requestedProfit,
-        uint256 allowedProfit,
-        uint256 remainingDomainCap
-    );
-
-    event SolvencyInvariantChecked(
-        uint256 totalAssetsUsdc,
-        uint256 totalLockedMarginUsdc,
-        bool isSolvent
-    );
+    /// @param pnlUsdc What the trader won after the fee (+), or lost (-)
+    event PositionClosed(uint256 indexed positionId, address indexed trader, int256 pnlUsdc, uint256 exitPrice);
 
     event PositionLiquidated(
         uint256 indexed positionId,
         address indexed trader,
         address indexed liquidator,
-        uint256 liquidationPrice
+        uint256 price
     );
+
+    event CloseRequested(uint256 indexed positionId, address indexed trader, uint256 exitTime);
+
+    event MarketConfigured(
+        bytes32 indexed market,
+        bytes32 feedId,
+        uint256 maxLeverage,
+        uint256 maxMarginUsdc,
+        uint256 maxNetPayoutUsdc,
+        bool isActive
+    );
+
+    event OwnershipTransferred(address indexed previousOwner, address indexed newOwner);
+    event SequencerChanged(address indexed sequencer);
 
     event LiquidityAdded(address indexed provider, uint256 usdcAmount, uint256 sharesMinted);
     event LiquidityRemoved(address indexed provider, uint256 sharesBurned, uint256 usdcReturned);
 
-    function openPosition(
-        bytes32 market,
-        bool isLong,
-        uint256 marginUsdc,
-        uint256 leverage,
-        uint256 oraclePrice,
-        uint256 acceptablePrice
-    ) external returns (uint256 positionId);
+    /// @notice Gives a trade its opening price. Anyone may bring the report that covers its entryTime.
+    function setEntryPrice(uint256 positionId, bytes calldata signedReport) external;
 
-    function closePosition(
-        uint256 positionId,
-        uint256 currentOraclePrice
-    ) external returns (int256 netPnlUsdc);
+    /// @notice Fixes the second whose price a trade closes at. Only its trader may ask, and can't take it back.
+    function requestClose(uint256 positionId) external;
 
-    function liquidatePosition(
-        uint256 positionId,
-        uint256 currentOraclePrice
-    ) external;
+    /// @notice Closes a trade whose trader asked for it. Anyone may bring the report that covers its exitTime.
+    function settleClose(uint256 positionId, bytes calldata signedReport) external returns (int256 pnlUsdc);
 
-    function getDynamicExecutionPrice(
-        bytes32 market,
-        bool isLong,
-        uint256 orderSizeUsd,
-        uint256 oraclePrice
-    ) external view returns (uint256 executionPrice, uint256 spreadBps);
+    /// @notice Closes a trade whose trader asked FORCE_CLOSE_DELAY ago and nobody settled, at its fallbackPrice.
+    function forceClose(uint256 positionId) external returns (int256 pnlUsdc);
+
+    /// @notice Pays out a trade that has won the most it can. Anyone may call this.
+    function takeMaxProfit(uint256 positionId, bytes calldata signedReport) external returns (int256 pnlUsdc);
+
+    /// @notice Ends a trade that has lost LIQUIDATION_LOSS_BPS of its stake. Anyone may call this and keeps the rest.
+    function liquidatePosition(uint256 positionId, bytes calldata signedReport) external;
+
+    /// @notice Shows the vault a newer price, from the last MAX_PRICE_AGE seconds.
+    function updatePrice(bytes32 market, bytes calldata signedReport) external;
+
+    function getOpenPositions(address trader) external view returns (Position[] memory);
 
     function checkSolvencyInvariant() external view returns (bool isSolvent, uint256 totalAssets, uint256 totalLiabilities);
 }

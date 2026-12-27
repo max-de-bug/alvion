@@ -1,114 +1,65 @@
+// The trader's wallet. Its key exists only in this browser's storage, and in the copy that the trader saves.
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
-import { ORDER_TYPES, EIP712_DOMAIN } from "./wagmi";
+import type { Address, Hex } from "viem";
 
 const STORAGE_KEY = "alvion_embedded_wallet_v2";
+const BACKUP_KEY = "alvion_wallet_backed_up"; // Address of the wallet whose key the user has saved
 
-export interface EmbeddedWalletState {
-  address: `0x${string}`;
+export interface EmbeddedWallet {
+  address: Address;
   alias: string;
-  privateKey: `0x${string}`;
-  isEmbedded: true;
+  privateKey: Hex;
 }
 
-export interface SignOrderParams {
-  market: string;
-  isLong: boolean;
-  price: number;
-  sizeUsd: number;
-  marginUsdc: number;
-  leverage: number;
+function toWallet(privateKey: Hex): EmbeddedWallet {
+  const { address } = privateKeyToAccount(privateKey);
+  return { address, alias: `Trader #${address.slice(2, 6).toUpperCase()}`, privateKey };
 }
 
-/**
- * Retrieve or automatically generate a non-custodial embedded wallet
- * Stored securely in client storage (zero-friction non-custodial onboarding)
- */
-export function getOrCreateEmbeddedWallet(): EmbeddedWalletState {
-  if (typeof window === "undefined") {
-    // SSR fallback dummy address
-    const fallbackAddress = "0x71C8364762A803325b335371b292723E59d64663" as `0x${string}`;
-    return {
-      address: fallbackAddress,
-      alias: "Trader #71C8",
-      privateKey: "0x0000000000000000000000000000000000000000000000000000000000000000",
-      isEmbedded: true,
-    };
-  }
-
-  let privateKey = localStorage.getItem(STORAGE_KEY) as `0x${string}` | null;
-
-  if (!privateKey || !privateKey.startsWith("0x") || privateKey.length !== 66) {
-    privateKey = generatePrivateKey();
-    try {
-      localStorage.setItem(STORAGE_KEY, privateKey);
-    } catch {
-      // storage unavailable
-    }
-  }
-
-  const account = privateKeyToAccount(privateKey);
-  const alias = `Trader #${account.address.slice(2, 6).toUpperCase()}`;
-
-  return {
-    address: account.address,
-    alias,
-    privateKey,
-    isEmbedded: true,
-  };
-}
-
-/**
- * Sign an EIP-712 order payload instantaneously via local cryptographic ECDSA
- * Zero external wallet popups (1-Click execution on Robinhood Chain L2)
- */
-export async function signOrderWithEmbeddedWallet(
-  privateKey: `0x${string}`,
-  params: SignOrderParams
-): Promise<{ signature: string; message: Record<string, unknown> }> {
-  const account = privateKeyToAccount(privateKey);
-  const now = Math.floor(Date.now() / 1000);
-  const nonce = BigInt(Date.now());
-  const expiry = BigInt(now + 86400);
-
-  const message = {
-    trader: account.address,
-    market: params.market,
-    isLong: params.isLong,
-    price: BigInt(Math.round(params.price * 1_000_000)),
-    sizeUsd: BigInt(Math.round(params.sizeUsd * 1_000_000)),
-    marginUsdc: BigInt(Math.round(params.marginUsdc * 1_000_000)),
-    leverage: BigInt(params.leverage),
-    nonce,
-    expiry,
-  };
-
-  const signature = await account.signTypedData({
-    domain: EIP712_DOMAIN,
-    types: ORDER_TYPES,
-    primaryType: "Order",
-    message,
-  });
-
-  return { signature, message };
-}
-
-/**
- * Regenerate a fresh embedded wallet (Reset Account)
- */
-export function resetEmbeddedWallet(): EmbeddedWalletState {
-  if (typeof window === "undefined") return getOrCreateEmbeddedWallet();
-  const newPrivateKey = generatePrivateKey();
+function store(key: string, value: string) {
   try {
-    localStorage.setItem(STORAGE_KEY, newPrivateKey);
+    localStorage.setItem(key, value);
   } catch {
-    // ignore
+    // The browser doesn't allow storage. The key still works until the page is closed, and can be saved by hand
   }
-  const account = privateKeyToAccount(newPrivateKey);
-  return {
-    address: account.address,
-    alias: `Trader #${account.address.slice(2, 6).toUpperCase()}`,
-    privateKey: newPrivateKey,
-    isEmbedded: true,
-  };
 }
 
+export function getOrCreateEmbeddedWallet(): EmbeddedWallet {
+  let saved: string | null = null;
+  try {
+    saved = localStorage.getItem(STORAGE_KEY);
+  } catch {
+    // See store()
+  }
+  return saved && /^0x[0-9a-fA-F]{64}$/.test(saved) ? toWallet(saved as Hex) : resetEmbeddedWallet();
+}
+
+/** Replaces the wallet with a new one. */
+export function resetEmbeddedWallet(): EmbeddedWallet {
+  const wallet = toWallet(generatePrivateKey());
+  store(STORAGE_KEY, wallet.privateKey);
+  return wallet;
+}
+
+/** Replaces the wallet with one that the user already has. Throws if the key is not valid. */
+export function importEmbeddedWallet(key: string): EmbeddedWallet {
+  const trimmed = key.trim();
+  const wallet = toWallet((trimmed.startsWith("0x") ? trimmed : `0x${trimmed}`) as Hex);
+  store(STORAGE_KEY, wallet.privateKey);
+  store(BACKUP_KEY, wallet.address); // Whoever can type it in has a copy
+  return wallet;
+}
+
+export function isWalletBackedUp(address: string): boolean {
+  try {
+    return localStorage.getItem(BACKUP_KEY) === address;
+  } catch {
+    return false;
+  }
+}
+
+export function markWalletBackedUp(address: string) {
+  store(BACKUP_KEY, address);
+  // Asks the browser not to delete this site's data when disk space runs low
+  void navigator.storage?.persist?.();
+}

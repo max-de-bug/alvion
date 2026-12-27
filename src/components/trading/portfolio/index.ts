@@ -1,4 +1,2 @@
-export { PositionsPanel } from "./PositionsPanel";
-export { VaultBackstopTab } from "./VaultBackstopTab";
-export { CreditsTab } from "./CreditsTab";
-export { ArchitectureDocsTab } from "./ArchitectureDocsTab";
+export { VaultTab } from "./VaultTab";
+export { HowItWorks } from "./HowItWorks";

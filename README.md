@@ -5,317 +5,324 @@
 <h1 align="center">Alvion</h1>
 
 <p align="center">
-  <strong>High-Frequency Decentralized Perpetual Exchange & Risk Engine for Tokenized Equities & Crypto</strong>
+  <strong>Bet on crypto going up or down, with up to 1000x, settled on Ink</strong>
 </p>
 
 <p align="center">
-  <a href="#system-architecture"><img src="https://img.shields.io/badge/Architecture-Hybrid%20CLOB%20%2B%20Vault%20LP-090D11?style=flat&logo=rust&logoColor=4ECCA3" alt="Architecture" /></a>
-  <a href="#rust-clob-matching-engine"><img src="https://img.shields.io/badge/Engine-Rust%20Zero--Copy%20Slab-12191F?style=flat&logo=rust&logoColor=white" alt="Rust CLOB" /></a>
-  <a href="#settlement--chain-layer"><img src="https://img.shields.io/badge/Settlement-Robinhood%20Chain%20(Orbit%20L2)-141B1F?style=flat&logo=arbitrum&logoColor=38BDF8" alt="Robinhood Chain" /></a>
-  <a href="#zero-gas-eip-712-execution"><img src="https://img.shields.io/badge/Orders-EIP--712%20Zero--Gas-162125?style=flat&logo=ethereum&logoColor=4ECCA3" alt="EIP-712" /></a>
-  <a href="#testing--verification"><img src="https://img.shields.io/badge/Tests-19%2F19%20Passing-1A242A?style=flat&logo=checkmarx&logoColor=4ECCA3" alt="Tests" /></a>
-</p>
-
-<p align="center">
-  <img src="public/alvion-twitter-header.jpg" width="100%" alt="Alvion Terminal Overview" />
+  <a href="#go-live-on-mainnet"><img src="https://img.shields.io/badge/Audit-not%20yet-1A242A?style=flat" alt="Not audited" /></a>
 </p>
 
 ---
 
 ## Table of Contents
 
-- [Overview](#overview)
-- [System Architecture](#system-architecture)
-- [Core Trading & Risk Mechanics](#core-trading--risk-mechanics)
-  - [1. Rust Zero-Copy CLOB Matching Engine](#1-rust-zero-copy-clob-matching-engine)
-  - [2. Percolator-Inspired Source-Domain Risk Firewall](#2-percolator-inspired-source-domain-risk-firewall)
-  - [3. Dynamic Leverage Dampener (Yakovenko Specification)](#3-dynamic-leverage-dampener-yakovenko-specification)
-  - [4. Single USDC Vault Market Maker (Avellaneda-Stoikov Skew)](#4-single-usdc-vault-market-maker-avellaneda-stoikov-skew)
-  - [5. Adaptive Dynamic Funding Rate](#5-adaptive-dynamic-funding-rate)
-  - [6. QFEX-Style Real-Time Account Value & Margin System](#6-qfex-style-real-time-account-value--margin-system)
-- [Markets Supported](#markets-supported)
-- [Domain-Driven Vertical Slice Layout](#domain-driven-vertical-slice-layout)
-- [Technology Stack](#technology-stack)
-- [Getting Started](#getting-started)
-  - [Prerequisites](#prerequisites)
-  - [Frontend Setup](#frontend-setup)
-  - [Rust Matching Engine Setup](#rust-matching-engine-setup)
-- [Testing & Quality Assurance](#testing--quality-assurance)
-- [Security & Invariants](#security--invariants)
+- [What It Is](#what-it-is)
+- [The Rules](#the-rules)
+- [How It Fits Together](#how-it-fits-together)
+- [Run It Locally](#run-it-locally)
+- [Run It on the Testnet](#run-it-on-the-testnet)
+- [Go Live on Mainnet](#go-live-on-mainnet)
+- [Settings](#settings)
+- [Tests](#tests)
+- [Security](#security)
 - [License](#license)
 
 ---
 
-## Overview
+## What It Is
 
-**Alvion** is an institutional-grade decentralized perpetual futures exchange designed for 24/7 trading of **tokenized NYSE/NASDAQ equities** (SPY, QQQ, NVDA, TSLA, AAPL, etc.) and **crypto perps** (BTC, ETH, SOL, AVAX) with up to **1000x dynamic leverage**.
+A trader picks a coin, an amount and a boost, and taps **UP** or **DOWN**. That is the whole screen: the coins, a
+chart, a few buttons and the open trades.
 
-Built on a hybrid architecture, Alvion fuses the execution velocity and capital efficiency of a centralized limit order book with the sovereign security of decentralized settlement:
-- **Off-Chain Execution**: Sub-millisecond, deterministic Price-Time Priority matching engine written in Rust using zero-copy slab memory arenas.
-- **On-Chain Settlement**: Batched relayer settlement and collateral clearing on **Robinhood Chain (Arbitrum Orbit L2 • Chain ID `4663`)**.
-- **Cryptographic Orders**: 1-click off-chain order placement and cancellation signed via **EIP-712** structured data through embedded non-custodial wallets (zero gas for order management).
-- **Mathematical Risk Firewall**: Source-Domain Junior PnL firewalls and dynamic leverage dampening that protect the core USDC liquidity vault against long-tail contagion and cascade liquidations.
+- Every trade is against one USDC vault, at **Nado's price**, with no spread.
+- The price is the one of **about 5 seconds after the tap**. The contract locks the trade in before anybody knows that
+  price, so nobody can trade on a price that they have already seen.
+- A trade ends by itself when it has lost 90% of its bet, or won 10 times it. The trader can take the money out at any
+  time before.
+- Alvion keeps **10% of a win** and nothing of a loss. Traders pay no gas: the engine pays it.
+- Traders' USDC stays in their own wallet until they trade. The wallet's key is only in their browser.
 
----
+## The Rules
 
-## System Architecture
+Every number here is a constant in [`AlvionPerpVault.sol`](./contracts/AlvionPerpVault.sol), or a setting of the
+market in [`deploy-config.json`](./contracts/deploy-config.json).
 
-<p align="center">
-  <img src="public/alvion-architecture.svg" width="100%" alt="Alvion System Architecture" />
-</p>
+| | Rule |
+| :--- | :--- |
+| Boost | Up to 1000x. Configured: 1000x on BTC and ETH. The testnet also has SOL and AVAX at 100x |
+| Bet | 1 USDC up to the market's largest bet. Configured: 100 USDC |
+| Price | Halfway between the best bid and offer on [Nado](https://nado.xyz), signed by Alvion for one exact second. No spread |
+| First price check | Alvion signs no price while Nado's is more than 0.1% away from Hyperliquid's |
+| Second price check | On mainnet the contract refuses a price that is more than 1% away from Chainlink's free price feed on Ink |
+| Which second | 4 seconds after the block that locks the trade in. The same when a trade closes |
+| Signed trades | Valid for 60 seconds. Each opens one trade at most |
+| Fee | 10% of a win. Nothing on a loss |
+| Largest win | 10 times the bet before the fee, so the trader gets 10 times the bet back. Then the trade ends |
+| Lost bet | At a loss of 90% the trade ends and the whole bet is lost. What the price left of it, at most 10%, pays whoever ended the trade |
+| Vault's reserve | Each open trade sets aside the most it can win: 9 times its bet. The vault takes no trade it couldn't pay |
+| Payout limit | A market takes no new trades once traders have won its limit in it, net. Configured: 5,000 USDC on mainnet |
+| Without Alvion | The trader asks the contract to close (`requestClose`). 5 minutes later they may close the trade themselves (`forceClose`), at the last price that the contract had when they asked |
 
-<p align="center">
-  <sub>Rendered with <a href="https://pele.run">Pele</a> · <strong>Mint:</strong> Zero-Gas EIP-712 Order &amp; Settlement Path · <strong>Cyan:</strong> 2s Oracle / Vault MM Loop &amp; Live WebSocket Stream</sub>
-</p>
+At 1000x, a move of 0.09% against the trader loses the bet and a move of 1% their way wins 10 times it.
 
-<details>
-<summary>View Mermaid source (Universal Flowchart · Pele &amp; Mermaid compatible)</summary>
+## How It Fits Together
 
-```mermaid
-flowchart TD
-    subgraph Client ["Client Tier (Next.js 16 / React 19)"]
-        direction LR
-        UI["Trading Terminal"] -->|"Sign Order"| EW(["Embedded Wallet · EIP-712"]) -->|"Submit"| API["Next.js API Routes"]
-    end
+1. The trader's wallet, which lives in the browser, signs the trade (EIP-712) and the site's API passes it to the
+   engine.
+2. The engine checks it and sends it to the vault contract on Ink at once. From then on nobody can change or cancel it.
+3. The trade gets the price of 4 seconds later. The price service signs Nado's price of every second. The engine
+   brings the one of exactly that second to the vault, which has it checked by a second contract: is it signed with
+   the right key, and close to Chainlink's free feed? Anyone else may bring it too: only one report fits.
+4. Closing works the same way: locked in first, priced 4 seconds later.
+5. The engine looks at the prices every second, and ends trades that lost 90% or won 10 times their bet.
+6. The browser reads balances and open trades from the chain itself, not from the engine.
 
-    subgraph Engine ["Off-Chain Matching Engine (Rust CLOB)"]
-        direction TB
-        ORC[("HL / NYSE / Pyth Oracles")] -->|"2s Tick"| SEQ["Sequencer and Vault MM"]
-        WS["Axum REST and WS (:8080)"] -->|"Margin Check"| SLAB["Zero-Copy Slab Arena (FIFO)"]
-        SEQ -->|"3-Level Quotes"| SLAB
-        SLAB -->|"Matched Fills"| PERC{"Percolator Firewall and Dampener"}
-    end
+The engine pays the gas of all this: about 2 cents for a trade from opening to closing (December 2026). Traders approve
+USDC and withdraw it with a signature, so they need no ETH, and Alvion needs no
+[paymaster](https://docs.inkonchain.com/build/paymaster-integration). Ink's public one would charge the gas to the
+trader, in USDC. It could help in one case, which isn't built: a trader without ETH who wants out while Alvion is down.
 
-    subgraph Settlement ["Settlement Layer (Robinhood Chain Orbit L2 · 4663)"]
-        direction LR
-        REL["On-Chain Relayer (30-Tx Batches)"] -->|"Batch Commit"| CH[("USDC Clearinghouse")] --- INS["15 Domain Insurance Buffers"]
-    end
+| Folder | What it is |
+| :--- | :--- |
+| [`contracts/`](./contracts) | The vault contract, the contract that checks the prices, and their Foundry tests |
+| [`clob-engine/`](./clob-engine) | The engine. It checks each signed trade, locks it in, brings it its price, and ends trades that lost 90% or won 10 times their bet. The folder keeps its old name |
+| [`src/`](./src) | The site: the trading screen, the Vault page and How it works |
+| [`scripts/`](./scripts) | The price service, deploying, the local chain, and the end-to-end test |
 
-    API -->|"Zero-Gas Order"| WS
-    WS -.->|"Live L2 Stream"| UI
-    PERC -->|"Verified Fills"| REL
+### The prices
+
+Trades get the price of Nado, an exchange on Ink. Its order book isn't on the chain, so
+[`scripts/prices.mjs`](./scripts/prices.mjs) reads Nado's public stream and signs one price for every second. This costs
+nothing.
+
+Nado is small: in December 2026 it traded about $90 million of BTC a day, and Hyperliquid $2.6 billion. So somebody could
+trade here and then push Nado's price. That is why [`scripts/quotes.mjs`](./scripts/quotes.mjs) compares each price with
+Hyperliquid's, and lets none through while they are more than 0.1% apart. Hyperliquid's price is never used instead.
+A quote older than 2 seconds isn't used either. So if one of the two can't be reached, there are no prices, and
+nothing trades until it is back. A new coin needs its Nado product number in that file.
+
+Whoever has the signing key could sign false prices. So [`AlvionPriceVerifier.sol`](./contracts/AlvionPriceVerifier.sol)
+compares each one with the *guard* of its market: a Chainlink price feed on Ink that any contract may read for free, and
+that Alvion doesn't control. In a day of December 2026, honest prices were at most 0.8% away from it, so the limit is 1%.
+In a crash, an honest price may have to wait up to a minute for the guard to catch up. Of Alvion's four
+coins, Chainlink has such a feed on Ink only for BTC and ETH, so mainnet has only those two. RedStone has a free one for
+SOL, but it keeps no earlier prices, and the contract can't work without them yet. What this can't prevent is under
+[What you have to trust](#what-you-have-to-trust).
+
+## Run It Locally
+
+One command starts a local chain that works like Ink, deploys the vault with the testnet's markets, and starts the
+engine and the site. Prices follow the real ones. Nothing in it is real money, and it needs no account
+anywhere.
+
+Needs [Foundry](https://getfoundry.sh) (anvil and forge), Rust and Node 22.18 or newer. On NixOS:
+`nix-shell -p nodejs_22 cargo rustc gcc foundry`.
+
+```bash
+npm ci
+npm run dev:local
 ```
 
-</details>
+Open the site that it prints. To get test money, click **Add USDC**, save the wallet's key when the site asks, then
+copy the wallet's address and paste it into the terminal. It sends 10,000 test USDC and 1 test ETH. Each start is a
+new, empty chain. Ctrl+C stops everything.
 
----
+## Run It on the Testnet
 
-## Core Trading & Risk Mechanics
+The testnet is Ink Sepolia. It works like mainnet, with two differences: your testnet key signs the prices, and they are
+not compared with a guard. The price feeds there can go a day without an update, which is too slow for that.
 
-### 1. Rust Zero-Copy CLOB Matching Engine
-Located in [`clob-engine/`](./clob-engine), the matching engine is written in pure Rust for high-throughput, low-latency execution:
-- **Deterministic Fixed-Point Math**: Replaces floating-point imprecision with integer scaling (`PRICE_SCALE = 1e6`, `USD_SCALE = 1e6`).
-- **Zero-Copy Slab Arenas**: Intrusive doubly-linked memory slabs avoid dynamic allocations on the critical matching path.
-- **Dual-Gate Margin Verification**: Validates trader collateral at initial order intake and re-verifies immediately before execution match.
-
-### 2. Percolator-Inspired Source-Domain Risk Firewall
-To prevent manipulated price wicks or illiquid anomalies on volatile assets from draining the core liquidity vault, each market operates as an isolated **Risk Domain** with its own Junior PnL ceiling:
-$$\text{Realizable PnL}_{\text{market}} \le \text{Isolated Insurance Fund}_{\text{market}}$$
-- Volatile equity and crypto pairs are strictly bounded to their dedicated domain insurance buffer.
-- Realized profits cannot exceed the domain's risk ceiling, protecting single-vault USDC liquidity providers against cross-market contagion.
-
-### 3. Dynamic Leverage Dampener (Yakovenko Specification)
-Rather than exposing the exchange to cascading liquidations under extreme leverage, Alvion monitors the **Open Interest Skew Utilization**:
-$$\text{Utilization} = \frac{|\text{Long OI} - \text{Short OI}|}{2 \times \text{Insurance Buffer}} \times 100\%$$
-
-| Skew Utilization | Status | Max Allowed Leverage | Risk Guardrail |
-| :---: | :---: | :---: | :--- |
-| **$< 50\%$** | `OPTIMAL` | **1000x** | Full trading capacity unlocked |
-| **$50\% - 75\%$** | `DAMPENED` | **100x** | Dynamic buffer compression |
-| **$75\% - 90\%$** | `GUARDED` | **50x** | Aggressive exposure dampening |
-| **$\ge 90\%$** | `RESTRICTED` | **10x** | Emergency ceiling; stops cascade risk |
-
-### 4. Single USDC Vault Market Maker (Avellaneda-Stoikov Skew)
-Located in [`clob-engine/src/vault_mm.rs`](./clob-engine/src/vault_mm.rs), the automated vault MM quotes layered bids and asks directly into the CLOB:
-- Generates 3 ladder levels of dual-sided depth centered around the live oracle price.
-- Dynamically offsets quoting prices using inventory skew:
-  $$\text{Skew Offset}_{\text{bps}} = \text{Net Skew Ratio} \times 30$$
-- Rebalances order depth every 5 minutes or upon significant oracle delta.
-
-### 5. Adaptive Dynamic Funding Rate
-Balances market demand between long and short open interest without arbitrary administrative fees:
-$$\text{Adaptive Funding Rate} = \text{Orderbook Premium} + \text{Vault Inventory Skew}$$
-Arbitrageurs are incentivized to step in and restore market symmetry whenever open interest diverges from the reference index.
-
-### 6. QFEX-Style Real-Time Account Value & Margin System
-The terminal features live institutional portfolio inspection matching professional derivatives exchanges:
-$$\text{Account Value (Total Equity)} = \text{Available Balance} + \text{Position Margin} + \text{Order Margin} + \text{Unrealized PnL}$$
-- **Available Balance**: Unencumbered collateral ready to trade or withdraw.
-- **Position Margin**: Margin collateral locked across open positions.
-- **Order Margin**: Collateral reserved for active resting limit orders.
-- **Unrealized PnL**: Mark-to-market floating profit/loss updated continuously.
-- **Anti-Slop Craftsmanship**: 100% solid, non-transparent terminal styling with 150ms anti-flicker grace periods, keyboard accessibility (`Escape`), and zero cosmetic AI clutter.
-
----
-
-## Markets Supported
-
-Alvion provides 24/7 continuous liquidity across 15 perpetual pairs:
-
-| Category | Symbols | Default Max Leverage | Settlement Asset |
-| :--- | :--- | :---: | :--- |
-| **Tokenized Equities (Indices)** | `SPY-USDCx`, `QQQ-USDCx` | 1000x | USDC (Robinhood Chain) |
-| **Tokenized Equities (Tech/Mega-Cap)** | `NVDA`, `TSLA`, `AAPL`, `MSFT`, `AMZN`, `GOOGL`, `META` | 1000x | USDC (Robinhood Chain) |
-| **Crypto-Native Equities** | `COIN-USDCx`, `MSTR-USDCx` | 1000x | USDC (Robinhood Chain) |
-| **Core Crypto Perps** | `BTC-USDCx`, `ETH-USDCx`, `SOL-USDCx`, `AVAX-USDCx` | 1000x | USDC (Robinhood Chain) |
-
----
-
-## Domain-Driven Vertical Slice Layout
-
-The frontend architecture in [`src/components/trading/`](./src/components/trading) is organized into bounded vertical slices:
-
-```
-src/components/trading/
-├── chart/                # Lightweight Charts & TradingView engines
-│   ├── TradingChart.tsx
-│   ├── TradingViewChart.tsx
-│   ├── AlvionNativeChart.tsx
-│   └── index.ts
-├── order-entry/          # Pro order controls, consumer mode, sliders
-│   ├── OrderPanel.tsx
-│   ├── OrderPanelPro.tsx
-│   ├── OrderPanelConsumer.tsx
-│   └── index.ts
-├── orderbook/            # High-frequency depth order book & tabs
-│   ├── OrderBookView.tsx
-│   ├── FullOrderBookTab.tsx
-│   └── index.ts
-├── portfolio/            # Positions, trades, secondary tabs, backstop
-│   ├── PositionsPanel.tsx
-│   ├── VaultBackstopTab.tsx
-│   ├── CreditsTab.tsx
-│   ├── ArchitectureDocsTab.tsx
-│   └── index.ts
-├── layout/               # Header, ticker bar, firewall, account hover card
-│   ├── TradingHeader.tsx
-│   ├── TradingFooter.tsx
-│   ├── MarketTickerBar.tsx
-│   ├── RiskFirewallBar.tsx
-│   ├── AccountValueHoverCard.tsx
-│   └── index.ts
-├── modals/               # Ephemeral overlays (Account, Market, Share PnL)
-│   ├── AccountModal.tsx
-│   ├── MarketSelectorModal.tsx
-│   ├── SharePnlModal.tsx
-│   └── index.ts
-├── shared/               # Reusable presentation primitives
-│   ├── MarketIcon.tsx
-│   ├── NotificationToast.tsx
-│   └── index.ts
-└── index.ts              # Root public barrel export
-```
-
----
-
-## Technology Stack
-
-- **Frontend Core**: [Next.js 16](https://nextjs.org/) (App Router), [React 19](https://react.dev/), [TypeScript 5](https://www.typescriptlang.org/)
-- **Styling & Tokens**: [Tailwind CSS v4](https://tailwindcss.com/), Lucide Icons
-- **State & Data**: [Zustand 5](https://zustand-demo.pmnd.rs/), [TanStack Query 5](https://tanstack.com/query)
-- **Financial Visualization**: [TradingView Lightweight Charts v5](https://www.tradingview.com/lightweight-charts/), [@number-flow/react](https://number-flow.barvian.me/)
-- **Matching Engine**: [Rust 2021 Edition](https://www.rust-lang.org/), [Tokio](https://tokio.rs/), [Axum 0.8](https://github.com/tokio-rs/axum), `rustc-hash`
-- **Web3 & Cryptography**: [Viem 2](https://viem.sh/), [Wagmi 3](https://wagmi.sh/), `tiny-keccak` (EIP-712 typing)
-
----
-
-## Getting Started
-
-### Prerequisites
-- **Node.js**: `>= 20.0.0`
-- **npm**: `>= 10.0.0`
-- **Rust Toolchain**: `>= 1.75.0` (`rustc`, `cargo`)
-
-### Frontend Setup
-
-1. **Clone the repository**:
+1. **Compile and deploy the vault**. The first run creates a wallet in `.ink-testnet.key` (ignored by git) and tells
+   you its address:
    ```bash
-   git clone https://github.com/your-org/alvion.git
-   cd alvion
+   npm run contract:build
+   npm run deploy:testnet
+   ```
+   Send that address some Ink Sepolia ETH for gas from one of
+   [these faucets](https://docs.inkonchain.com/tools/faucets), then run `npm run deploy:testnet` again.
+
+2. **Fund the vault**. Each open trade needs 9 times its bet in the vault, so nobody can trade while it is empty. Only
+   the wallet that owns the vault can deposit. Send test USDC to the same address with
+   [Circle's faucet](https://faucet.circle.com) (choose Ink, 20 USDC at a time), then:
+   ```bash
+   npm run deploy:testnet -- --deposit 18    # Room for $2 of open bets
    ```
 
-2. **Install dependencies**:
+3. **Start the prices, the engine and the site**, each in a terminal of its own. The engine finds the deployment by
+   itself:
    ```bash
-   npm install
-   ```
-
-3. **Start the Next.js development server**:
-   ```bash
+   npm run prices:testnet
+   npm run engine
    npm run dev
    ```
-   Open [http://localhost:3000](http://localhost:3000) in your browser.
+   The wallet in the browser needs test USDC too: click **Add USDC** and send some to the address there.
 
-4. **Build for production**:
+## Go Live on Mainnet
+
+> **The contracts have not been audited.** A mistake in them can lose all the money they hold. Have them audited, run it on the
+> testnet for a few weeks, and get legal advice: bets with high leverage against the house may count as gambling or as
+> derivatives where your users live.
+
+1. **Check that you may use the prices**. Nado's and Hyperliquid's are public and free, but nobody has checked yet
+   whether their terms allow a product like this one. Nado's
+   [API terms](https://docs.nado.xyz/developer-resources/api-sdk-terms-of-use) were only a placeholder in December 2026, so
+   ask Nado. Ask your lawyer about it too.
+
+2. **Check the settings**. This compares them with the real chain, and today's prices with their guards. It needs
+   no wallet and sends nothing:
    ```bash
-   npm run build
-   npm run start
+   npm run contract:build
+   npm run deploy:mainnet
    ```
 
-### Rust Matching Engine Setup
+3. **Prepare three wallets**, each with a new key:
+   - The *owner* controls the vault, its money and who signs the prices. Never put its key on a server.
+   - The *engine* wallet only sends trades and prices, and pays gas.
+   - The *price* wallet only signs prices. It needs no money, but its key is the most dangerous one on the server.
 
-To run the standalone high-frequency CLOB engine locally:
+   Send ETH on Ink to the first two: the check prints how much the owner needs, and 0.01 ETH lasts the engine for about
+   900 trades. The owner also needs the USDC for the deposit.
+
+4. **Deploy**. Enter the owner's key without saving it in your shell's history:
+   ```bash
+   read -rs DEPLOYER_PRIVATE_KEY && export DEPLOYER_PRIVATE_KEY
+   export SEQUENCER_ADDRESS=0x...       # The engine wallet's address
+   export PRICES_SIGNER_ADDRESS=0x...   # The price wallet's address
+   npm run deploy:mainnet -- --real-money
+   npm run deploy:mainnet -- --real-money --deposit 9000
+   unset DEPLOYER_PRIVATE_KEY
+   ```
+   Traders' wins are paid from the deposit. 9,000 USDC leaves room for ten open bets of 100 USDC. Start with an amount
+   that you can afford to lose.
+
+5. **Run the price service, the engine and the site on one server**, from the project's folder, all restarted
+   automatically. The first two listen only on 127.0.0.1. They need the settings below. Give each its own file, such as a
+   systemd `EnvironmentFile`, and its own user, so that a break-in at the site doesn't reach the price key. Never
+   type a key on the command line.
+   ```bash
+   # The price service: npm run prices:mainnet
+   PRICES_PRIVATE_KEY=0x...
+   ```
+   ```bash
+   # The engine: npm run engine
+   ALVION_DEPLOYMENT=deployments/ink-mainnet.json
+   SEQUENCER_PRIVATE_KEY=0x...
+   INK_RPC_URL=https://...
+   ```
+   The RPC is your own: the public one refuses many requests. Start the site with `npm run build` followed by
+   `npm run start`.
+   - Run only **one** engine and one price service for a vault.
+   - Keep the server's clock synchronized. If it is more than 2 seconds off, there are no prices.
+   - Keep the folder `prices-history`. Trades that were locked in before a restart get their price from it.
+   - Put the site behind HTTPS, with a limit on requests for each visitor.
+   - Stop the engine with `SIGTERM`. It then sends the trades that came in before it exits.
+   - The engine sends one transaction after another, which is enough for about 20 openings and closings a minute.
+     More than that wait in line.
+
+6. **Block countries if your lawyer says so**. Set `BLOCKED_COUNTRIES` for the site, for example `US,GB`. Visitors from
+   there can't start trades, but can still close them and withdraw. The country comes from Cloudflare's or Vercel's
+   header, so visitors must reach the site only through one of them: without the header, every visitor counts as
+   blocked, and anyone who reaches the server directly could send a false one.
+
+7. **Watch it**. `http://127.0.0.1:8080/health` fails when there are no prices, when the chain can't be read, when Ink's
+   clock is behind, when the engine is out of gas, or when the vault holds less than it owes. Set an alarm on it, and
+   see [what an outage costs](#what-you-have-to-trust). `engineGasEth` in `http://127.0.0.1:8080/api/settlement` is the
+   engine's ETH: refill it before it runs out.
+
+### If the price key is stolen
+
+Stop the engine first, so that no new trade starts. Then name a new key, with the owner's. The old one is worthless as
+soon as this is through:
 
 ```bash
-# Run CLOB engine in release mode
-cargo run --release --manifest-path clob-engine/Cargo.toml
-
-# Or via npm script alias
-npm run engine
+read -rs DEPLOYER_PRIVATE_KEY && export DEPLOYER_PRIVATE_KEY
+export SEQUENCER_ADDRESS=0x...       # As before
+export PRICES_SIGNER_ADDRESS=0x...   # The new price wallet's address
+npm run deploy:mainnet -- --real-money
+unset DEPLOYER_PRIVATE_KEY
 ```
 
-The WebSocket server binds to `127.0.0.1:8080`, exposing real-time order submission, cancellation, and depth feed streaming.
+Start the price service with the new key, and then the engine.
 
----
+## Settings
 
-## Testing & Quality Assurance
+Each market in [`contracts/deploy-config.json`](./contracts/deploy-config.json) has these. Run the deploy command again
+to apply changes.
 
-Alvion maintains a zero-warning, zero-error engineering policy across all layers:
+| Setting | Meaning |
+| :--- | :--- |
+| `guard` | The [Chainlink price feed](https://docs.chain.link/data-feeds/price-feeds/addresses) on Ink that the market's prices are compared with. Required on mainnet, and fixed once the market exists |
+| `maxLeverage` | The largest boost, 1 to 1000 |
+| `maxBetUsd` | The largest bet, in USDC |
+| `maxNetPayoutUsd` | The market takes no new trades once traders have won this much in it, net |
+| `active` | Optional, `true` if left out. `false` stops new trades in the market. Open trades can still be closed |
 
-### 1. TypeScript Static Analysis
+| Environment variable | Purpose |
+| :--- | :--- |
+| `ALVION_DEPLOYMENT` | The engine's deployment file. Needed once there is both a testnet and a mainnet one |
+| `SEQUENCER_PRIVATE_KEY` | The engine's key. Without it, the engine reads its network's key file, such as `.ink-testnet.key` |
+| `PRICES_PRIVATE_KEY` | The key that signs the prices. On the testnet, the price service reads `.ink-testnet.key` without it |
+| `SEQUENCER_ADDRESS`, `PRICES_SIGNER_ADDRESS` | For deploying to mainnet: the addresses of the engine's and the price service's keys |
+| `INK_RPC_URL` | The engine's RPC. Default: the public one, which refuses many requests. Browsers always use the public one |
+| `ENGINE_URL` | Where the site finds the engine. Default: `http://127.0.0.1:8080` |
+| `BLOCKED_COUNTRIES` | Countries where the site starts no trades, as ISO codes: `US,GB` |
+| `ENGINE_BIN` | For `dev:local` and `test:settlement`: an engine that is already built |
+
+## Tests
+
 ```bash
-npx tsc --noEmit
+npx tsc --noEmit                                  # The site's types
+npm run lint                                      # The site's code
+cargo test --manifest-path clob-engine/Cargo.toml # The engine, including that it reads signed trades like the site and the contract
+FOUNDRY_PROFILE=deploy forge test                 # The contract, compiled as it is deployed. Needs Foundry
+npm run test:amounts                              # How the page reads a bet that someone typed
+npm run test:prices                               # Which prices are used, and which are refused
+npm run test:settlement                           # Contract, engine and deploy script together on a local chain
 ```
 
-### 2. ESLint Static Analysis
-```bash
-npm run lint
-```
+The contract's and the engine's tests read the same signed price, made by the price service. `test:settlement` opens, closes and ends
+trades through the real engine: it checks the price and the fee, a lost bet, the largest win, the payout limit,
+withdrawals, missing prices, and the way out without the engine. It takes about two minutes, because trades wait on
+purpose.
 
-### 3. Rust CLOB Engine Test Suite
-Comprehensive unit and integration test coverage across the matching core, memory layouts, and risk models:
-```bash
-cargo test --manifest-path clob-engine/Cargo.toml
-```
+## Security
 
-**Passing Test Verification (19/19)**:
-- `slab::tests::test_fifo_matching_order` (Deterministic Price-Time Priority matching)
-- `slab::tests::test_intrusive_unlinking_at_any_position` (Zero-copy slab manipulation)
-- `slab::tests::test_slab_order_compact_memory_layout` (Memory packing verification)
-- `domain::tests::test_1000x_leverage_liquidation_math` (Sub-basis-point liquidation math)
-- `domain::tests::test_percolator_dynamic_leverage_dampener` (Buffer skew downscaling)
-- `robinhood::tests::test_keccak256` & `test_robinhood_address_validation` (EIP-712 cryptographic verification)
-- `engine::tests::test_sequencer_tick_purges_expired_with_retain` (Atomic orderbook expiration)
-- `ws::tests::test_ws_broadcaster_dispatch` & `test_parse_client_message_formats` (Client socket pipelines)
+1. **The vault can always pay**. After anything that moves money, the contract checks that it holds every open bet plus
+   its own money, and that its own money covers every open trade's largest win. Otherwise the transaction fails.
+2. **Traders keep their money**. Their USDC stays in their wallet until a trade opens, and goes back to it when the trade
+   closes. Their key is kept in the browser and never sent to a server. The site loads no scripts from other sites. The
+   owner can take only the vault's free money, never a bet or what is set aside for a win.
+3. **Nobody trades on a known price**. A trade is locked in first, and gets the price of 4 seconds later. Ink's blocks
+   carry a time up to a second in the past, and the price of a second can be up to a second older than it, so 4
+   seconds is the least that is safe. Don't make `PRICE_DELAY` shorter, and don't take prices from Hyperliquid's
+   `allMids`: they can be more than 10 seconds old.
+4. **Nothing is locked in**. Without the engine, traders close their trades through the contract itself, and withdraw
+   with their own wallet. They then need a little ETH for gas.
 
----
+### What you have to trust
 
-## Security & Invariants
-
-1. **Strict Solvency Invariant**:
-   $$\sum \text{Collateral Deposits} + \text{Vault Reserves} \ge \sum \text{Open Margin} + \sum \text{Unrealized Gains}$$
-2. **Non-Custodial Architecture**:
-   - Trader funds reside in smart contract vaults.
-   - Off-chain engine possesses execution authorization only through valid EIP-712 signatures.
-   - Private keys are stored in secure local storage or hardware enclaves; keys are never transmitted to backend servers.
-3. **Contagion Isolation**:
-   - Equities and crypto risk domains are cryptographically isolated. A catastrophic liquidation cascade in an equity market (e.g. TSLA earnings gap) cannot draw upon the insurance funds of BTC or SPY.
-
----
+- **Alvion, for the prices**. It signs them and is on the other side of every trade. The contract only refuses prices
+  that are more than 1% away from Chainlink's feed, and at 1000x a move of 0.09% already decides a trade.
+- **Whoever can get at the price key**. With it, somebody could make their own trades win the most they can. A
+  market stops new trades once traders have won its payout limit, but trades that are open by then can still win. In the
+  worst case that is everything in the vault. So deposit little, keep the limits low, and protect that key.
+- **Nado**, for the prices to be right. The comparison with Hyperliquid limits what pushing Nado's price can bring, but
+  doesn't prevent it: a push of less than 0.1% passes, and at 1000x that can decide a trade.
+- **Hyperliquid and Chainlink**, to be there for the comparisons. If a guard ever stops, its market does
+  too: open trades can then only be closed as if Alvion were gone, and you have to deploy a new vault.
+- **The engine**, to be there. Only somebody who gets the signed prices can price trades. While the engine is
+  down, no trade starts, and none ends by its price. Trades that were already locked in get the price of their second
+  when it is back. But a trader who asked to close, and waited 5 minutes, can leave at the last price that the contract
+  had. If the market has moved since, that price can be better for them, and the vault pays the difference, up to the
+  trade's largest win. So an outage of more than 5 minutes can cost the vault money.
+- **The engine**, to be quick. It could hold a signed trade back for up to 60 seconds. It can't change the trade, and
+  can't know the price that it will get.
+- **The owner**, who sets the markets' limits and names the engine's wallet and the price key.
 
 ## License
 
 This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
 
 <p align="center">
-  <sub>Engineered with precision for institutional decentralized finance.</sub>
+  <sub>Engineered with precision.</sub>
 </p>

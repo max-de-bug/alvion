@@ -1,78 +1,51 @@
+// Compiles the contracts into artifacts/, from where scripts/deploy_ink.mjs deploys them.
 const fs = require("fs");
 const path = require("path");
 const solc = require("solc");
 
+const contractsDir = path.resolve(__dirname, "../contracts");
+const artifactsDir = path.resolve(__dirname, "../artifacts");
+const CONTRACTS = {
+  AlvionPerpVault: "AlvionPerpVault.sol",
+  AlvionPriceVerifier: "AlvionPriceVerifier.sol",
+};
+
+const MAX_CODE_SIZE = 24_576; // Bytes. No chain takes a bigger contract (EIP-170)
+
 function compile() {
-  console.log("Compiling Alvion smart contracts with solc 0.8.24...");
-
-  const contractsDir = path.resolve(__dirname, "../contracts");
-  const vaultPath = path.join(contractsDir, "AlvionPerpVault.sol");
-  const iVaultPath = path.join(contractsDir, "interfaces/IAlvionVault.sol");
-  const iPythPath = path.join(contractsDir, "interfaces/IPyth.sol");
-
-  const vaultSource = fs.readFileSync(vaultPath, "utf8");
-  const iVaultSource = fs.readFileSync(iVaultPath, "utf8");
-  const iPythSource = fs.readFileSync(iPythPath, "utf8");
+  console.log(`Compiling with solc ${solc.version()} (this takes about a minute)...`);
 
   const input = {
     language: "Solidity",
-    sources: {
-      "AlvionPerpVault.sol": { content: vaultSource },
-      "interfaces/IAlvionVault.sol": { content: iVaultSource },
-      "interfaces/IPyth.sol": { content: iPythSource },
-    },
+    sources: Object.fromEntries(
+      Object.values(CONTRACTS).map((file) => [file, { content: fs.readFileSync(path.join(contractsDir, file), "utf8") }])
+    ),
     settings: {
-      optimizer: {
-        enabled: true,
-        runs: 200,
-      },
-      outputSelection: {
-        "*": {
-          "*": ["abi", "evm.bytecode"],
-        },
-      },
+      // The same as [profile.deploy] in foundry.toml, so the tests cover the code that is deployed
+      optimizer: { enabled: true, runs: 200 },
+      viaIR: true,
+      evmVersion: "cancun",
+      outputSelection: { "*": { "*": ["abi", "evm.bytecode.object", "evm.deployedBytecode.object"] } },
     },
   };
+  const findImport = (file) => ({ contents: fs.readFileSync(path.join(contractsDir, file), "utf8") });
+  const output = JSON.parse(solc.compile(JSON.stringify(input), { import: findImport }));
 
-  const output = JSON.parse(solc.compile(JSON.stringify(input)));
+  for (const problem of output.errors ?? []) console.warn(problem.formattedMessage);
+  if (output.errors?.some((e) => e.severity === "error")) process.exit(1);
 
-  if (output.errors) {
-    let hasError = false;
-    for (const error of output.errors) {
-      if (error.severity === "error") {
-        console.error("Compilation error:", error.formattedMessage);
-        hasError = true;
-      } else {
-        console.warn("Compilation warning:", error.formattedMessage);
-      }
-    }
-    if (hasError) {
+  fs.mkdirSync(artifactsDir, { recursive: true });
+  for (const [contractName, file] of Object.entries(CONTRACTS)) {
+    const { abi, evm } = output.contracts[file][contractName];
+    const size = evm.deployedBytecode.object.length / 2;
+    if (size > MAX_CODE_SIZE) {
+      console.error(`✗ ${contractName} is too big: ${size} bytes, but at most ${MAX_CODE_SIZE} can be deployed`);
       process.exit(1);
     }
+    const artifactFile = path.join(artifactsDir, `${contractName}.json`);
+    fs.writeFileSync(artifactFile, JSON.stringify({ contractName, abi, bytecode: `0x${evm.bytecode.object}` }, null, 2) + "\n");
+    console.log(`✓ Saved ${path.relative(process.cwd(), artifactFile)} (${size} bytes when deployed)`);
   }
-
-  const contract = output.contracts["AlvionPerpVault.sol"]["AlvionPerpVault"];
-  const artifactsDir = path.resolve(__dirname, "../artifacts");
-  if (!fs.existsSync(artifactsDir)) {
-    fs.mkdirSync(artifactsDir, { recursive: true });
-  }
-
-  const artifact = {
-    contractName: "AlvionPerpVault",
-    abi: contract.abi,
-    bytecode: "0x" + contract.evm.bytecode.object,
-  };
-
-  fs.writeFileSync(
-    path.join(artifactsDir, "AlvionPerpVault.json"),
-    JSON.stringify(artifact, null, 2)
-  );
-
-  console.log("✓ Contract compiled successfully!");
-  console.log(`✓ Bytecode length: ${artifact.bytecode.length} bytes`);
-  console.log(`✓ ABI functions: ${artifact.abi.filter((x) => x.type === "function").length}`);
-  console.log(`✓ Saved to: ${path.join(artifactsDir, "AlvionPerpVault.json")}`);
 }
 
 compile();
-

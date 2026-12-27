@@ -2,6 +2,9 @@
 
 import React, { useState, useEffect, useCallback } from "react";
 import { createPortal } from "react-dom";
+import type { Address, SettlementConfig } from "@/lib/settlement";
+import { WalletBackup } from "./WalletBackup";
+import { WithdrawForm } from "./WithdrawForm";
 import {
   X,
   Copy,
@@ -11,6 +14,7 @@ import {
   ShieldCheck,
   Wallet,
   ArrowDownToLine,
+  ArrowUpFromLine,
 } from "lucide-react";
 
 interface AccountModalProps {
@@ -19,14 +23,17 @@ interface AccountModalProps {
   initialTab?: "deposit" | "account";
   address: string;
   alias: string;
+  settlement: SettlementConfig;
   walletBalance: number;
-  faucetWallet: (amount: number) => void;
-  exportPrivateKey: () => string;
+  privateKey: string;
+  importWallet: (key: string) => boolean;
+  isBackedUp: boolean;
+  confirmBackup: (key: string) => boolean;
+  withdraw: (to: Address, amount: number) => Promise<string>;
   resetAccount: () => void;
-  onDepositSuccess?: (amount: number) => void;
 }
 
-const PRESET_AMOUNTS = [500, 1000, 2500, 5000, 10000];
+const INK_SEPOLIA = 763373;
 
 export const AccountModal = React.memo<AccountModalProps>(function AccountModal({
   isOpen,
@@ -34,19 +41,21 @@ export const AccountModal = React.memo<AccountModalProps>(function AccountModal(
   initialTab = "deposit",
   address,
   alias,
+  settlement,
   walletBalance,
-  faucetWallet,
-  exportPrivateKey,
+  privateKey,
+  importWallet,
+  isBackedUp,
+  confirmBackup,
+  withdraw,
   resetAccount,
-  onDepositSuccess,
 }) {
   const [mounted, setMounted] = useState(false);
-  const [activeTab, setActiveTab] = useState<"deposit" | "account">(initialTab);
+  const [activeTab, setActiveTab] = useState<"deposit" | "withdraw" | "account">(initialTab);
   const [copiedAddress, setCopiedAddress] = useState(false);
   const [showKey, setShowKey] = useState(false);
+  const [importFailed, setImportFailed] = useState(false);
   const [copiedKey, setCopiedKey] = useState(false);
-  const [customAmount, setCustomAmount] = useState<string>("");
-  const [depositSuccessMsg, setDepositSuccessMsg] = useState<string | null>(null);
 
   useEffect(() => {
     setMounted(true);
@@ -57,7 +66,7 @@ export const AccountModal = React.memo<AccountModalProps>(function AccountModal(
     if (isOpen) {
       setActiveTab(initialTab);
       setShowKey(false);
-      setDepositSuccessMsg(null);
+      setImportFailed(false);
     }
   }, [isOpen, initialTab]);
 
@@ -92,29 +101,11 @@ export const AccountModal = React.memo<AccountModalProps>(function AccountModal(
 
   const handleCopyKey = useCallback(() => {
     if (typeof window !== "undefined") {
-      navigator.clipboard.writeText(exportPrivateKey());
+      navigator.clipboard.writeText(privateKey);
       setCopiedKey(true);
       setTimeout(() => setCopiedKey(false), 2000);
     }
-  }, [exportPrivateKey]);
-
-  const executeDeposit = useCallback((amount: number) => {
-    if (amount <= 0 || isNaN(amount)) return;
-    faucetWallet(amount);
-    if (onDepositSuccess) onDepositSuccess(amount);
-    setDepositSuccessMsg(`+$${amount.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} USDC credited`);
-    const timer = setTimeout(() => setDepositSuccessMsg(null), 3000);
-    return () => clearTimeout(timer);
-  }, [faucetWallet, onDepositSuccess]);
-
-  const handleCustomSubmit = (e: React.FormEvent) => {
-    e.preventDefault();
-    const parsed = parseFloat(customAmount);
-    if (!isNaN(parsed) && parsed > 0) {
-      executeDeposit(parsed);
-      setCustomAmount("");
-    }
-  };
+  }, [privateKey]);
 
   if (!isOpen || !mounted) return null;
 
@@ -146,6 +137,16 @@ export const AccountModal = React.memo<AccountModalProps>(function AccountModal(
             </button>
             <button
               type="button"
+              onClick={() => setActiveTab("withdraw")}
+              className={`flex items-center gap-1.5 px-3 py-1 text-xs font-semibold tracking-wide transition-colors cursor-pointer ${
+                activeTab === "withdraw" ? "bg-[#1E2931] text-white shadow-xs" : "text-[#8C9DA6] hover:text-white"
+              }`}
+            >
+              <ArrowUpFromLine className="w-3.5 h-3.5 text-[#8C9DA6]" />
+              <span>Withdraw</span>
+            </button>
+            <button
+              type="button"
               onClick={() => setActiveTab("account")}
               className={`flex items-center gap-1.5 px-3 py-1 text-xs font-semibold tracking-wide transition-colors cursor-pointer ${
                 activeTab === "account"
@@ -170,7 +171,9 @@ export const AccountModal = React.memo<AccountModalProps>(function AccountModal(
 
         {/* Modal Body */}
         <div className="p-5 flex flex-col gap-4 text-xs font-sans max-h-[80vh] overflow-y-auto">
-          {activeTab === "deposit" ? (
+          {activeTab === "withdraw" ? (
+            <WithdrawForm settlement={settlement} address={address} balance={walletBalance} onWithdraw={withdraw} />
+          ) : activeTab !== "account" ? (
             /* =================== DEPOSIT VIEW =================== */
             <div className="flex flex-col gap-4">
               {/* Balance Card */}
@@ -190,71 +193,39 @@ export const AccountModal = React.memo<AccountModalProps>(function AccountModal(
                 </div>
               </div>
 
-              {/* Success Notification Banner */}
-              {depositSuccessMsg && (
-                <div className="flex items-center gap-2 p-2.5 bg-[#142820] border border-[#4ECCA3]/40 text-[#4ECCA3] text-xs font-mono font-medium rounded-none animate-in fade-in duration-200">
-                  <Check className="w-3.5 h-3.5" />
-                  <span>{depositSuccessMsg}</span>
+              {!isBackedUp ? (
+                <WalletBackup key={address} privateKey={privateKey} confirmBackup={confirmBackup} />
+              ) : (
+                <div className="flex flex-col gap-2 text-[11.5px] text-[#8C9DA6] leading-relaxed">
+                  <span>
+                    To add funds, send USDC on <b className="text-white">{settlement.chainName}</b> to your wallet:
+                  </span>
+                  <button
+                    type="button"
+                    onClick={handleCopyAddress}
+                    className="flex items-center justify-between gap-2 p-2.5 bg-[#090E11] border border-[#212D33] hover:border-[#4ECCA3]/50 font-mono text-[11px] text-white cursor-pointer"
+                  >
+                    <span className="break-all text-left">{address}</span>
+                    {copiedAddress ? <Check className="w-3.5 h-3.5 text-[#4ECCA3]" /> : <Copy className="w-3.5 h-3.5" />}
+                  </button>
+                  <span className="text-amber-400">
+                    Only send USDC, and only on {settlement.chainName}. Anything sent on another network may be lost.
+                  </span>
+                  {settlement.chainId === INK_SEPOLIA && (
+                    <span>
+                      It is free test money from{" "}
+                      <a href="https://faucet.circle.com" target="_blank" rel="noreferrer" className="text-[#4ECCA3] underline">
+                        Circle&apos;s faucet
+                      </a>. Choose Ink there.
+                    </span>
+                  )}
                 </div>
               )}
-
-              {/* Quick Preset Deposit Buttons */}
-              <div className="flex flex-col gap-2">
-                <span className="text-[11px] font-medium text-[#8C9DA6]">
-                  Select Amount
-                </span>
-                <div className="grid grid-cols-5 gap-1.5">
-                  {PRESET_AMOUNTS.map((amt) => (
-                    <button
-                      key={amt}
-                      type="button"
-                      onClick={() => executeDeposit(amt)}
-                      className="py-2.5 rounded-none border border-[#212D33] bg-[#141B1F] hover:bg-[#1E2931] hover:border-[#4ECCA3]/50 text-white font-mono font-semibold text-xs transition-colors cursor-pointer text-center"
-                    >
-                      +${amt >= 1000 ? `${amt / 1000}k` : amt}
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              {/* Custom Deposit Input */}
-              <form onSubmit={handleCustomSubmit} className="flex flex-col gap-2 pt-1">
-                <span className="text-[11px] font-medium text-[#8C9DA6]">
-                  Custom Amount
-                </span>
-                <div className="flex gap-2">
-                  <div className="relative flex-1">
-                    <span className="absolute left-3 top-1/2 -translate-y-1/2 text-xs font-mono text-[#8C9DA6]">
-                      $
-                    </span>
-                    <input
-                      type="number"
-                      min="1"
-                      step="any"
-                      placeholder="Enter USDC amount..."
-                      value={customAmount}
-                      onChange={(e) => setCustomAmount(e.target.value)}
-                      className="w-full h-9 pl-7 pr-14 bg-[#090E11] border border-[#212D33] focus:border-[#4ECCA3]/60 rounded-none text-xs text-white font-mono outline-none"
-                    />
-                    <span className="absolute right-3 top-1/2 -translate-y-1/2 text-[10.5px] font-mono text-[#8C9DA6]">
-                      USDC
-                    </span>
-                  </div>
-                  <button
-                    type="submit"
-                    className="h-9 px-4 bg-[#4ECCA3] hover:bg-[#43B892] text-black font-semibold text-xs rounded-none transition-colors cursor-pointer shrink-0"
-                  >
-                    Deposit
-                  </button>
-                </div>
-              </form>
 
               {/* Settlement Footnote */}
               <div className="flex items-start gap-2 pt-2 border-t border-[#1A2429] text-[10.5px] text-[#728087] leading-relaxed">
                 <ShieldCheck className="w-3.5 h-3.5 text-[#4ECCA3] shrink-0 mt-0.5" />
-                <span>
-                  Testnet funds settle directly to your embedded non-custodial address on Robinhood Chain L2 with zero gas fees.
-                </span>
+                <span>Lost your browser data? Restore the wallet with your saved key under Account.</span>
               </div>
             </div>
           ) : (
@@ -269,7 +240,7 @@ export const AccountModal = React.memo<AccountModalProps>(function AccountModal(
                   <div>
                     <div className="font-bold text-white text-xs">{alias}</div>
                     <div className="text-[10.5px] text-[#728087] font-mono">
-                      Robinhood Chain L2 • Chain ID 4663
+                      {`${settlement.chainName} • Chain ID ${settlement.chainId}`}
                     </div>
                   </div>
                 </div>
@@ -328,7 +299,7 @@ export const AccountModal = React.memo<AccountModalProps>(function AccountModal(
                       Keep this private key confidential. It provides direct ownership of this embedded wallet:
                     </span>
                     <div className="font-mono text-[10px] text-slate-300 break-all bg-black/60 p-2 border border-[#1E272C]">
-                      {exportPrivateKey()}
+                      {privateKey}
                     </div>
                     <button
                       type="button"
@@ -344,6 +315,42 @@ export const AccountModal = React.memo<AccountModalProps>(function AccountModal(
                   </p>
                 )}
               </div>
+
+              {/* Restore a wallet */}
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  const input = e.currentTarget.elements.namedItem("key") as HTMLInputElement;
+                  if (!window.confirm("Replace the wallet in this browser with the one that has this key?")) return;
+                  if (importWallet(input.value)) onClose();
+                  else setImportFailed(true);
+                }}
+                className="flex flex-col gap-1.5"
+              >
+                <label htmlFor="restore-key" className="text-[11px] font-medium text-[#8C9DA6]">
+                  Restore a wallet from its key
+                </label>
+                <div className="flex gap-2">
+                  <input
+                    id="restore-key"
+                    name="key"
+                    type="password"
+                    autoComplete="off"
+                    className="flex-1 min-w-0 h-9 px-3 bg-[#090E11] border border-[#212D33] focus:border-[#4ECCA3]/60 text-xs text-white font-mono outline-none"
+                  />
+                  <button
+                    type="submit"
+                    className="h-9 px-4 bg-[#141E24] hover:bg-[#1C2931] text-[#4ECCA3] border border-[#283842] font-semibold text-xs cursor-pointer"
+                  >
+                    Restore
+                  </button>
+                </div>
+                {importFailed && (
+                  <span role="alert" className="text-[10.5px] text-[#F43F5E]">
+                    Not restored. Check the key, and save the key of your current wallet first if it holds money.
+                  </span>
+                )}
+              </form>
 
               {/* Reset Account */}
               <div className="flex items-center justify-between pt-2 border-t border-[#1A2429]">
@@ -372,7 +379,7 @@ export const AccountModal = React.memo<AccountModalProps>(function AccountModal(
         <div className="px-5 py-3 bg-[#0A0E12] border-t border-[#1E272C] flex items-center justify-between text-[11px] font-mono text-[#728087]">
           <span className="flex items-center gap-1.5">
             <span className="w-1.5 h-1.5 bg-[#4ECCA3] rounded-none" />
-            <span>Robinhood Chain L2 • Subsidized Gas</span>
+            <span>{`${settlement.chainName} • Alvion pays the gas`}</span>
           </span>
           <button
             type="button"

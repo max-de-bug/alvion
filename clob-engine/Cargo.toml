@@ -5,14 +5,13 @@ edition = "2021"
 
 [dependencies]
 tokio = { version = "1", features = ["full"] }
-axum = { version = "0.8", features = ["ws"] }
-tower-http = { version = "0.6", features = ["cors"] }
+axum = "0.8"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-uuid = { version = "1.11", features = ["v4", "serde"] }
-chrono = { version = "0.4", features = ["serde"] }
-tiny-keccak = { version = "2.0", features = ["keccak"] }
 hex = "0.4"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
-futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
-rustc-hash = "2.1"
+# On-chain settlement: contract calls, EIP-712 signatures and signing transactions
+alloy-primitives = { version = "1.4", features = ["k256", "rlp", "serde"] }
+alloy-sol-types = "1.4"
+alloy-rlp = "0.3"
+k256 = { version = "0.13", features = ["ecdsa"] }

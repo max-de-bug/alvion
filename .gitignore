@@ -13,6 +13,13 @@
 # testing
 /coverage
 
+# signed prices of the last day
+/prices-history/
+
+# foundry
+/contracts/out/
+/contracts/cache/
+
 # next.js
 /.next/
 /out/

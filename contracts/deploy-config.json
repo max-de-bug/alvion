@@ -1,5 +1,59 @@
 {
   "networks": {
+    "ink-testnet": {
+      "name": "Ink Sepolia",
+      "chainId": 763373,
+      "rpcUrl": "https://rpc-gel-sepolia.inkonchain.com",
+      "nativeCurrency": "ETH",
+      "explorer": "https://explorer-sepolia.inkonchain.com",
+      "usdcContract": "0xFabab97dCE620294D2B0b0e46C68964e326300Ac",
+      "pricesUrl": "http://127.0.0.1:8090",
+      "markets": {
+        "BTC": {
+          "maxLeverage": 1000,
+          "maxBetUsd": 100,
+          "maxNetPayoutUsd": 10000
+        },
+        "ETH": {
+          "maxLeverage": 1000,
+          "maxBetUsd": 100,
+          "maxNetPayoutUsd": 10000
+        },
+        "SOL": {
+          "maxLeverage": 100,
+          "maxBetUsd": 100,
+          "maxNetPayoutUsd": 10000
+        },
+        "AVAX": {
+          "maxLeverage": 100,
+          "maxBetUsd": 100,
+          "maxNetPayoutUsd": 10000
+        }
+      }
+    },
+    "ink-mainnet": {
+      "name": "Ink",
+      "chainId": 57073,
+      "rpcUrl": "https://rpc-gel.inkonchain.com",
+      "nativeCurrency": "ETH",
+      "explorer": "https://explorer.inkonchain.com",
+      "usdcContract": "0x2D270e6886d130D724215A266106e6832161EAEd",
+      "pricesUrl": "http://127.0.0.1:8091",
+      "markets": {
+        "BTC": {
+          "guard": "0x671A7714C8366F7E8732A230bfEFB69B2ab6f016",
+          "maxLeverage": 1000,
+          "maxBetUsd": 100,
+          "maxNetPayoutUsd": 5000
+        },
+        "ETH": {
+          "guard": "0x963d5d3aD2Dfd3fe759d376fF62A0963176DBdF5",
+          "maxLeverage": 1000,
+          "maxBetUsd": 100,
+          "maxNetPayoutUsd": 5000
+        }
+      }
+    },
     "avalancheFuji": {
       "name": "Avalanche Fuji Testnet",
       "chainId": 43113,
@@ -18,12 +72,5 @@
       "usdcContract": "0xB97EF9Ef8734C71904D8002F8b6Bc66Dd9c48a6E",
       "pythOracle": "0x4305FB66699C3B2702D4d05CF36551390A4c69C6"
     }
-  },
-  "vaultParameters": {
-    "maxLeverage": 100,
-    "collateralToken": "USDC",
-    "settlementToken": "USDC",
-    "pricingModel": "Hyperliquid / Oracle Price + Dynamic Spread (Skew Impact + Size Impact)",
-    "executionType": "Option A: Hybrid CLOB + Single USDC Vault Backstop"
   }
 }

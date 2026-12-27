@@ -2,7 +2,6 @@
 pragma solidity ^0.8.24;
 
 import "./interfaces/IAlvionVault.sol";
-import "./interfaces/IPyth.sol";
 
 interface IERC20 {
     function transfer(address recipient, uint256 amount) external returns (bool);
@@ -10,301 +9,208 @@ interface IERC20 {
     function balanceOf(address account) external view returns (uint256);
 }
 
+/// @dev AlvionPriceVerifier. It reverts unless Alvion's price service signed the report and its price is plausible.
+interface IVerifierProxy {
+    function verify(bytes calldata payload, bytes calldata parameterPayload) external payable returns (bytes memory);
+}
+
 /**
  * @title AlvionPerpVault
- * @notice Option A: Hybrid CLOB + Single USDC Vault on Avalanche C-Chain
- * @dev Percolator-enhanced architecture:
- *      1. Junior PnL & Source-Domain Risk Firewalls:
- *         Positive PnL on volatile tokens cannot drain the primary USDC vault.
- *      2. Mathematical Solvency Invariants:
- *         Total Assets >= Total Liabilities strictly checked.
- *      3. Fast off-chain matching with on-chain EIP-712 settlement.
- *      4. Up to 100x leverage with 100% USDC collateral & settlement throughout.
+ * @notice Up or down trades with up to 1000x leverage against one USDC vault on Ink.
+ * @dev The vault is the counterparty of every trade: it pays the winners and keeps what the losers lose.
+ *
+ *      Every trade opens and closes at a signed price, with no spread. That is only safe if nobody can pick the
+ *      price they trade at: with 1000x leverage, knowing a price move of 0.1% in advance doubles a stake. The
+ *      signed price reports can be known before they reach this contract, so a trade is locked in first and priced
+ *      after: opening or closing fixes a second PRICE_DELAY in the future, and only the report that covers exactly
+ *      that second can price it. By then neither the trader nor the engine can change or cancel anything, so it
+ *      doesn't matter who brings the report.
+ *
+ *      What protects the traders:
+ *      1. Nobody can trade for them without their signature, or with more than they signed.
+ *      2. A trade can't lose more than its stake, and every possible win is set aside when the trade opens.
+ *      3. If the engine stops, they can still close: requestClose, then forceClose FORCE_CLOSE_DELAY later.
+ *
+ *      What protects the vault:
+ *      1. A trade can win at most MAX_PROFIT_MULTIPLE times its stake, and the fee is a share of the win.
+ *      2. Each market has a largest stake and stops taking trades once traders have won too much there.
  */
 contract AlvionPerpVault is IAlvionVault {
-    // Avalanche C-Chain Native Circle USDC: 0xB97EF9Ef8734C71904D8002F8b6Bc66Dd9c48a6E
     IERC20 public immutable usdc;
+    IVerifierProxy public immutable verifier; // Checks the prices. A vault keeps it for good
     address public owner;
-    address public sequencer; // Authorized off-chain matching engine address
-    IPyth public pyth; // Pyth Network Pull Oracle on Avalanche
+    address public sequencer; // The engine that fills signed trades
 
-    // Pricing & Risk Parameters
-    uint256 public constant BPS_DENOMINATOR = 10000;
-    uint256 public constant PRICE_PRECISION = 1e18;
-    uint256 public constant USDC_DECIMALS_FACTOR = 1e12; // scales 6 decimals USDC to 18 decimals
-    uint256 public constant MAX_LEVERAGE = 100;
-    uint256 public constant MAINTENANCE_MARGIN_BPS = 80; // 0.8%
-    uint256 public constant BASE_SPREAD_BPS = 5; // 0.05%
-    uint256 public constant TRADING_FEE_BPS = 6; // 0.06%
+    uint256 public constant BPS = 10_000;
+    uint256 public constant MAX_LEVERAGE = 1000;
+    uint256 public constant MIN_MARGIN_USDC = 1e6; // 1 USDC
+    uint256 public constant PROFIT_FEE_BPS = 1000; // 10% of what a trade wins. Nothing when it loses
+    uint256 public constant MAX_PROFIT_MULTIPLE = 10; // A trade wins at most 10 times its stake
+    uint256 public constant LIQUIDATION_LOSS_BPS = 9000; // A trade ends once it has lost 90% of its stake
+    /// @notice Seconds from locking a trade in to the second that prices it.
+    /// @dev Long enough that nobody knows the price yet: Ink's blocks carry a time up to 1 second in the past, and
+    ///      the price of a second can be from up to 1 second before it (MAX_QUOTE_AGE in scripts/prices.mjs).
+    uint256 public constant PRICE_DELAY = 4;
+    uint256 public constant MAX_DELAY = 60; // Seconds a signed request stays valid
+    uint256 public constant MAX_PRICE_AGE = 60; // Seconds a price stays recent enough to end a trade by itself
+    uint256 public constant FORCE_CLOSE_DELAY = 5 minutes;
 
-    // EIP-712 TypeHash
+    /// @dev A signed price, in the layout of Chainlink Data Streams' schema V3. Prices have 18 decimals.
+    struct Report {
+        bytes32 feedId;
+        uint32 validFromTimestamp; // The report covers every second from this one...
+        uint32 observationsTimestamp; // ...to this one
+        uint192 nativeFee;
+        uint192 linkFee;
+        uint32 expiresAt;
+        int192 price;
+        int192 bid;
+        int192 ask;
+    }
+
+    // EIP-712. The name and version must match what the website signs (src/lib/settlement.ts).
     bytes32 public immutable DOMAIN_SEPARATOR;
     bytes32 public constant ORDER_TYPEHASH = keccak256(
-        "Order(address trader,string market,bool isLong,uint256 price,uint256 sizeUsd,uint256 marginUsdc,uint256 leverage,uint256 nonce,uint256 expiry)"
+        "Order(address trader,string market,bool isLong,uint256 marginUsdc,uint256 leverage,uint256 signedAt,uint256 nonce)"
     );
+    bytes32 public constant CLOSE_TYPEHASH = keccak256("ClosePosition(address trader,uint256 positionId,uint256 signedAt)");
 
-    struct EIP712Order {
+    /// @notice A trade, as its trader signed it.
+    struct Order {
         address trader;
         string market;
         bool isLong;
-        uint256 price;
-        uint256 sizeUsd;
-        uint256 marginUsdc;
+        uint256 marginUsdc; // The stake
         uint256 leverage;
-        uint256 nonce;
-        uint256 expiry;
+        uint256 signedAt; // Unix time. The trade can be placed until MAX_DELAY after it
+        uint256 nonce; // Makes two otherwise equal orders different
     }
 
-    // Vault LP Accounting
+    /// @notice A trader's request to close one of their trades.
+    struct Close {
+        address trader;
+        uint256 positionId;
+        uint256 signedAt;
+    }
+
+    // The vault's money, which only the owner deposits
     uint256 public totalVaultLiquidityUsdc;
     uint256 public totalVaultShares;
-    uint256 public totalLockedMarginUsdc;
     mapping(address => uint256) public lpShares;
+    /// @notice The open trades' largest possible wins. The vault never holds less than this.
+    uint256 public totalReservedUsdc;
+    /// @notice The open trades' stakes. They belong to the traders until their trades close.
+    uint256 public totalLockedMarginUsdc;
 
-    // Percolator-inspired: Source-Domain Risk Mapping
-    mapping(bytes32 => MarketDomain) public marketDomains;
-
-    // Positions & Markets
     uint256 public nextPositionId = 1;
     mapping(uint256 => Position) public positions;
-    mapping(bytes32 => MarketState) public markets;
-    mapping(address => uint256[]) public userPositionIds;
-    mapping(bytes32 => bool) public executedOrderHashes;
+    mapping(bytes32 => Market) public markets;
+    mapping(bytes32 => bool) public usedOrders; // Order hashes. Each signed order opens one trade at most
+    mapping(address => uint256[]) private _openPositionIds;
+    mapping(uint256 => uint256) private _openPositionIndex; // Position id => index in _openPositionIds
 
-    // Events
-    event MatchedOrdersSettled(
-        uint256 indexed makerPositionId,
-        uint256 indexed takerPositionId,
-        address maker,
-        address taker,
-        bytes32 market,
-        uint256 matchPrice,
-        uint256 matchSizeUsd
-    );
-
-    // Reentrancy guard
     uint256 private _status = 1;
 
     modifier nonReentrant() {
-        require(_status == 1, "REENTRANCY_GUARD");
+        if (_status != 1) revert Reentrancy();
         _status = 2;
         _;
         _status = 1;
     }
 
     modifier onlyOwner() {
-        require(msg.sender == owner, "ONLY_OWNER");
+        if (msg.sender != owner) revert OnlyOwner();
         _;
     }
 
     modifier onlySequencer() {
-        require(msg.sender == sequencer || msg.sender == owner, "ONLY_SEQUENCER");
+        if (msg.sender != sequencer && msg.sender != owner) revert OnlySequencer();
         _;
     }
 
-    // Percolator Invariant: Guarantees conservation of value after state transitions
+    /// @dev Runs after every function that moves money.
     modifier verifySolvency() {
         _;
-        (bool isSolvent, uint256 assets, uint256 liabilities) = checkSolvencyInvariant();
-        require(isSolvent, "SOLVENCY_INVARIANT_VIOLATED");
-        emit SolvencyInvariantChecked(assets, liabilities, true);
+        (bool isSolvent,,) = checkSolvencyInvariant();
+        if (!isSolvent) revert SolvencyInvariantViolated();
     }
 
-    constructor(address _usdc, address _sequencer) {
-        require(_usdc != address(0), "INVALID_USDC_ADDRESS");
+    constructor(address _usdc, address _verifier, address _sequencer) {
+        if (_usdc == address(0) || _verifier == address(0)) revert ZeroAddress();
         usdc = IERC20(_usdc);
+        verifier = IVerifierProxy(_verifier);
         owner = msg.sender;
         sequencer = _sequencer != address(0) ? _sequencer : msg.sender;
 
         DOMAIN_SEPARATOR = keccak256(
             abi.encode(
                 keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)"),
-                keccak256(bytes("AlvionExchange")),
-                keccak256(bytes("1.0")),
+                keccak256(bytes("Alvion Perpetuals")),
+                keccak256(bytes("3")),
                 block.chainid,
                 address(this)
             )
         );
-
-        // Initialize default Avalanche markets & Junior PnL domain caps
-        _initMarketAndDomain("AVAX", 10_000_000 * 1e6, 100, 250_000 * 1e6, 500_000 * 1e6);
-        _initMarketAndDomain("BTC", 50_000_000 * 1e6, 100, 1_000_000 * 1e6, 2_000_000 * 1e6);
-        _initMarketAndDomain("ETH", 30_000_000 * 1e6, 100, 750_000 * 1e6, 1_500_000 * 1e6);
-        _initMarketAndDomain("SOL", 20_000_000 * 1e6, 100, 500_000 * 1e6, 1_000_000 * 1e6);
-        _initMarketAndDomain("SPY", 100_000_000 * 1e6, 50, 1_000_000 * 1e6, 2_000_000 * 1e6);
-        _initMarketAndDomain("NVDA", 50_000_000 * 1e6, 50, 500_000 * 1e6, 1_000_000 * 1e6);
-        _initMarketAndDomain("TSLA", 50_000_000 * 1e6, 50, 500_000 * 1e6, 1_000_000 * 1e6);
-        _initMarketAndDomain("AAPL", 50_000_000 * 1e6, 50, 500_000 * 1e6, 1_000_000 * 1e6);
-        _initMarketAndDomain("QQQ", 50_000_000 * 1e6, 50, 500_000 * 1e6, 1_000_000 * 1e6);
     }
 
-    function _initMarketAndDomain(
+    // ==========================================
+    // OWNER
+    // ==========================================
+
+    /**
+     * @notice Adds a market with the feed that prices it, or changes its limits.
+     * @dev Nothing on-chain says which coin a feed is for: scripts/deploy_ink.mjs sets that. A market keeps its
+     *      feed for good, because open trades must close at the prices they opened with.
+     */
+    function configureMarket(
         bytes32 symbol,
-        uint256 maxOi,
-        uint256 maxLev,
-        uint256 domainInsuranceUsdc,
-        uint256 maxRealizablePnlCap
-    ) internal {
-        markets[symbol] = MarketState({
-            longOpenInterestUsd: 0,
-            shortOpenInterestUsd: 0,
-            maxOpenInterestUsd: maxOi,
-            baseSpreadBps: BASE_SPREAD_BPS,
-            maxLeverage: maxLev,
-            isActive: true
-        });
+        bytes32 feedId,
+        uint256 maxLeverage,
+        uint256 maxMarginUsdc,
+        uint256 maxNetPayoutUsdc,
+        bool isActive
+    ) external onlyOwner {
+        if (maxLeverage < 1 || maxLeverage > MAX_LEVERAGE) revert InvalidLeverage();
+        if (maxMarginUsdc < MIN_MARGIN_USDC || maxMarginUsdc > type(uint128).max) revert InvalidLimit();
+        if (maxNetPayoutUsdc > type(uint128).max) revert InvalidLimit();
 
-        marketDomains[symbol] = MarketDomain({
-            isolatedInsuranceUsdc: domainInsuranceUsdc,
-            maxRealizablePnlCap: maxRealizablePnlCap,
-            currentRealizedPnl: 0,
-            epochStartTimestamp: block.timestamp
-        });
-    }
-
-    // ==========================================
-    // OPTION A: HYBRID CLOB EIP-712 SETTLEMENT
-    // ==========================================
-
-    function settleMatchedOrders(
-        EIP712Order calldata makerOrder,
-        bytes calldata makerSig,
-        EIP712Order calldata takerOrder,
-        bytes calldata takerSig,
-        uint256 matchPrice,
-        uint256 matchSizeUsd
-    ) public onlySequencer nonReentrant verifySolvency returns (uint256 makerPosId, uint256 takerPosId) {
-        require(block.timestamp <= makerOrder.expiry, "MAKER_ORDER_EXPIRED");
-        require(block.timestamp <= takerOrder.expiry, "TAKER_ORDER_EXPIRED");
-        require(makerOrder.isLong != takerOrder.isLong, "ORDERS_SAME_DIRECTION");
-
-        bytes32 makerHash = hashOrder(makerOrder);
-        bytes32 takerHash = hashOrder(takerOrder);
-        require(!executedOrderHashes[makerHash], "MAKER_ORDER_ALREADY_FILLED");
-
-        _verifySignature(makerHash, makerOrder.trader, makerSig);
-        _verifySignature(takerHash, takerOrder.trader, takerSig);
-
-        // Collect margin in USDC
-        require(usdc.transferFrom(makerOrder.trader, address(this), makerOrder.marginUsdc), "MAKER_MARGIN_FAILED");
-        require(usdc.transferFrom(takerOrder.trader, address(this), takerOrder.marginUsdc), "TAKER_MARGIN_FAILED");
-
-        totalLockedMarginUsdc += (makerOrder.marginUsdc + takerOrder.marginUsdc);
-
-        bytes32 marketBytes = bytes32(bytes(makerOrder.market));
-
-        makerPosId = nextPositionId++;
-        positions[makerPosId] = Position({
-            id: makerPosId,
-            trader: makerOrder.trader,
-            market: marketBytes,
-            isLong: makerOrder.isLong,
-            marginUsdc: makerOrder.marginUsdc,
-            leverage: makerOrder.leverage,
-            sizeUsd: matchSizeUsd,
-            entryPrice: matchPrice,
-            openTimestamp: block.timestamp,
-            isOpen: true
-        });
-
-        takerPosId = nextPositionId++;
-        positions[takerPosId] = Position({
-            id: takerPosId,
-            trader: takerOrder.trader,
-            market: marketBytes,
-            isLong: takerOrder.isLong,
-            marginUsdc: takerOrder.marginUsdc,
-            leverage: takerOrder.leverage,
-            sizeUsd: matchSizeUsd,
-            entryPrice: matchPrice,
-            openTimestamp: block.timestamp,
-            isOpen: true
-        });
-
-        emit MatchedOrdersSettled(
-            makerPosId,
-            takerPosId,
-            makerOrder.trader,
-            takerOrder.trader,
-            marketBytes,
-            matchPrice,
-            matchSizeUsd
-        );
-    }
-
-    function settleMatchedOrdersWithPyth(
-        bytes[] calldata priceUpdateData,
-        EIP712Order calldata makerOrder,
-        bytes calldata makerSig,
-        EIP712Order calldata takerOrder,
-        bytes calldata takerSig,
-        uint256 matchPrice,
-        uint256 matchSizeUsd
-    ) external payable onlySequencer returns (uint256 makerPosId, uint256 takerPosId) {
-        if (address(pyth) != address(0) && priceUpdateData.length > 0) {
-            uint256 fee = pyth.getUpdateFee(priceUpdateData);
-            require(msg.value >= fee, "INSUFFICIENT_PYTH_FEE");
-            pyth.updatePriceFeeds{value: fee}(priceUpdateData);
+        Market storage m = markets[symbol];
+        if (m.maxLeverage == 0) {
+            if (bytes2(feedId) != 0x0003) revert UnsupportedFeed(); // Other schemas hold other fields
+            m.feedId = feedId;
+        } else if (m.feedId != feedId) {
+            revert PriceFeedFixed();
         }
-        return settleMatchedOrders(makerOrder, makerSig, takerOrder, takerSig, matchPrice, matchSizeUsd);
+        m.maxLeverage = maxLeverage;
+        m.maxMarginUsdc = maxMarginUsdc;
+        m.maxNetPayoutUsdc = maxNetPayoutUsdc;
+        m.isActive = isActive;
+
+        emit MarketConfigured(symbol, feedId, maxLeverage, maxMarginUsdc, maxNetPayoutUsdc, isActive);
     }
 
-    function setPythOracle(address _pyth) external onlyOwner {
-        pyth = IPyth(_pyth);
+    function setSequencer(address _sequencer) external onlyOwner {
+        if (_sequencer == address(0)) revert ZeroAddress();
+        sequencer = _sequencer;
+        emit SequencerChanged(_sequencer);
     }
 
-    function hashOrder(EIP712Order calldata order) public view returns (bytes32) {
-        return keccak256(
-            abi.encodePacked(
-                "\x19\x01",
-                DOMAIN_SEPARATOR,
-                keccak256(
-                    abi.encode(
-                        ORDER_TYPEHASH,
-                        order.trader,
-                        keccak256(bytes(order.market)),
-                        order.isLong,
-                        order.price,
-                        order.sizeUsd,
-                        order.marginUsdc,
-                        order.leverage,
-                        order.nonce,
-                        order.expiry
-                    )
-                )
-            )
-        );
+    function transferOwnership(address _newOwner) external onlyOwner {
+        if (_newOwner == address(0)) revert ZeroAddress();
+        emit OwnershipTransferred(owner, _newOwner);
+        owner = _newOwner;
     }
 
-    function _verifySignature(bytes32 hash, address signer, bytes calldata signature) internal pure {
-        if (signature.length == 65) {
-            bytes32 r;
-            bytes32 s;
-            uint8 v;
-            assembly {
-                r := calldataload(signature.offset)
-                s := calldataload(add(signature.offset, 32))
-                v := byte(0, calldataload(add(signature.offset, 64)))
-            }
-            if (v < 27) v += 27;
-            address recovered = ecrecover(hash, v, r, s);
-            require(recovered == signer && recovered != address(0), "INVALID_EIP712_SIGNATURE");
-        }
-    }
-
-    // ==========================================
-    // LP SINGLE USDC VAULT FUNCTIONS
-    // ==========================================
-
-    function depositLiquidity(uint256 usdcAmount) external nonReentrant returns (uint256 sharesMinted) {
-        require(usdcAmount > 0, "ZERO_DEPOSIT");
-        require(usdc.transferFrom(msg.sender, address(this), usdcAmount), "USDC_TRANSFER_FAILED");
+    /// @notice Only the owner funds the vault. Shares stay withdrawable by their holder if ownership moves.
+    function depositLiquidity(uint256 usdcAmount) external onlyOwner nonReentrant verifySolvency returns (uint256 sharesMinted) {
+        _pullUsdc(msg.sender, usdcAmount);
 
         if (totalVaultShares == 0 || totalVaultLiquidityUsdc == 0) {
             sharesMinted = usdcAmount;
         } else {
             sharesMinted = (usdcAmount * totalVaultShares) / totalVaultLiquidityUsdc;
         }
+        if (sharesMinted == 0) revert DepositTooSmall();
 
         totalVaultShares += sharesMinted;
         totalVaultLiquidityUsdc += usdcAmount;
@@ -313,305 +219,370 @@ contract AlvionPerpVault is IAlvionVault {
         emit LiquidityAdded(msg.sender, usdcAmount, sharesMinted);
     }
 
-    function withdrawLiquidity(uint256 shares) external nonReentrant returns (uint256 usdcAmount) {
-        require(shares > 0 && lpShares[msg.sender] >= shares, "INVALID_SHARES");
+    /// @notice Takes money out of the vault, but never what is set aside for open trades.
+    function withdrawLiquidity(uint256 shares) external nonReentrant verifySolvency returns (uint256 usdcAmount) {
+        if (shares == 0 || shares > lpShares[msg.sender]) revert InvalidShares();
 
         usdcAmount = (shares * totalVaultLiquidityUsdc) / totalVaultShares;
+        if (totalVaultLiquidityUsdc - usdcAmount < totalReservedUsdc) revert LiquidityInUse();
         lpShares[msg.sender] -= shares;
         totalVaultShares -= shares;
         totalVaultLiquidityUsdc -= usdcAmount;
 
-        require(usdc.transfer(msg.sender, usdcAmount), "USDC_TRANSFER_FAILED");
+        _sendUsdc(msg.sender, usdcAmount);
         emit LiquidityRemoved(msg.sender, shares, usdcAmount);
     }
 
     // ==========================================
-    // MARKET ORDERS (FILL AGAINST SINGLE USDC VAULT)
+    // TRADING
     // ==========================================
 
-    function openPosition(
-        bytes32 market,
-        bool isLong,
-        uint256 marginUsdc,
-        uint256 leverage,
-        uint256 oraclePrice,
-        uint256 acceptablePrice
-    ) external nonReentrant verifySolvency returns (uint256 positionId) {
-        MarketState storage m = markets[market];
-        require(m.isActive, "MARKET_INACTIVE");
-        require(leverage >= 1 && leverage <= m.maxLeverage, "INVALID_LEVERAGE");
-        require(marginUsdc >= 10 * 1e6, "MIN_MARGIN_10_USDC");
-        require(totalVaultLiquidityUsdc > 0, "INSUFFICIENT_VAULT_LIQUIDITY");
+    /// @notice Places a signed trade and takes its stake. setEntryPrice gives it its price a few seconds later.
+    function openPosition(Order calldata order, bytes calldata signature)
+        external
+        onlySequencer
+        nonReentrant
+        verifySolvency
+        returns (uint256 positionId)
+    {
+        _checkTiming(order.signedAt);
+        bytes32 orderHash = hashOrder(order);
+        if (usedOrders[orderHash]) revert OrderAlreadyUsed();
+        usedOrders[orderHash] = true;
+        _verifySignature(orderHash, order.trader, signature);
+
+        positionId = _openPosition(order.trader, bytes32(bytes(order.market)), order.isLong, order.marginUsdc, order.leverage);
+    }
+
+    /// @inheritdoc IAlvionVault
+    function setEntryPrice(uint256 positionId, bytes calldata signedReport) external nonReentrant {
+        Position storage pos = _openTrade(positionId);
+        if (pos.entryPrice != 0) revert AlreadyPriced();
+        uint256 price = _readReportFor(pos.market, signedReport, pos.entryTime);
+        pos.entryPrice = price;
+        emit PositionPriced(positionId, pos.trader, price);
+    }
+
+    /// @inheritdoc IAlvionVault
+    function requestClose(uint256 positionId) external nonReentrant {
+        Position storage pos = _openTrade(positionId);
+        if (msg.sender != pos.trader) revert Unauthorized();
+        _requestClose(pos);
+    }
+
+    /// @notice The same with the trader's signature instead of a transaction from them. Anyone may send it.
+    function requestCloseFor(Close calldata close, bytes calldata signature) external nonReentrant {
+        _checkTiming(close.signedAt);
+        Position storage pos = _openTrade(close.positionId);
+        if (pos.trader != close.trader) revert Unauthorized();
+        _verifySignature(hashClose(close), close.trader, signature);
+        _requestClose(pos);
+    }
+
+    /// @inheritdoc IAlvionVault
+    function settleClose(uint256 positionId, bytes calldata signedReport)
+        external
+        nonReentrant
+        verifySolvency
+        returns (int256 pnlUsdc)
+    {
+        Position storage pos = _pricedTrade(positionId);
+        if (pos.exitTime == 0) revert CloseNotRequested();
+        uint256 price = _readReportFor(pos.market, signedReport, pos.exitTime);
+        pnlUsdc = _closePosition(pos, price);
+    }
+
+    /// @inheritdoc IAlvionVault
+    function takeMaxProfit(uint256 positionId, bytes calldata signedReport)
+        external
+        nonReentrant
+        verifySolvency
+        returns (int256 pnlUsdc)
+    {
+        Position storage pos = _pricedTrade(positionId);
+        uint256 price = _readReportDuring(pos, signedReport);
+        if (_rawPnl(pos, price) < int256(pos.marginUsdc * MAX_PROFIT_MULTIPLE)) revert MaxProfitNotReached();
+
+        pnlUsdc = _closePosition(pos, price);
+    }
+
+    /// @inheritdoc IAlvionVault
+    function liquidatePosition(uint256 positionId, bytes calldata signedReport) external nonReentrant verifySolvency {
+        Position storage pos = _pricedTrade(positionId);
+        uint256 price = _readReportDuring(pos, signedReport);
+        int256 margin = int256(pos.marginUsdc);
+        int256 left = margin + _rawPnl(pos, price);
+        if (left * int256(BPS) > margin * int256(BPS - LIQUIDATION_LOSS_BPS)) revert PositionHealthy();
+
+        _releasePosition(pos);
+        // The trader loses the whole stake. What the price left of it pays whoever ended the trade.
+        uint256 reward = left > 0 ? uint256(left) : 0;
+        totalVaultLiquidityUsdc += pos.marginUsdc - reward;
+        markets[pos.market].netPayoutUsdc -= margin;
+        if (reward > 0) _sendUsdc(msg.sender, reward);
+
+        emit PositionLiquidated(positionId, pos.trader, msg.sender, price);
+    }
+
+    /// @inheritdoc IAlvionVault
+    /// @dev Traders can't get the signed reports themselves, so this uses the newest price that the vault had
+    ///      when they asked. While the engine runs it settles the trade long before, at the price of its second.
+    function forceClose(uint256 positionId) external nonReentrant verifySolvency returns (int256 pnlUsdc) {
+        Position storage pos = _openTrade(positionId);
+        if (msg.sender != pos.trader) revert Unauthorized();
+        if (pos.exitTime == 0) revert CloseNotRequested();
+        if (block.timestamp < pos.exitTime + FORCE_CLOSE_DELAY) revert TooEarly();
+
+        pnlUsdc = _closePosition(pos, pos.fallbackPrice);
+    }
+
+    /// @inheritdoc IAlvionVault
+    /// @dev Only the engine: otherwise a trader could show the vault the best price of the last minutes, and then ask
+    ///      to close with that as the price that forceClose uses.
+    function updatePrice(bytes32 market, bytes calldata signedReport) external onlySequencer nonReentrant {
+        (,, uint256 to) = _readReport(market, signedReport);
+        _checkAge(to);
+    }
+
+    // ==========================================
+    // INSIDE
+    // ==========================================
+
+    function _openPosition(address trader, bytes32 symbol, bool isLong, uint256 marginUsdc, uint256 leverage)
+        internal
+        returns (uint256 positionId)
+    {
+        Market storage m = markets[symbol];
+        if (m.maxLeverage == 0) revert UnknownMarket();
+        if (!m.isActive) revert MarketInactive();
+        if (leverage < 1 || leverage > m.maxLeverage) revert InvalidLeverage();
+        if (marginUsdc < MIN_MARGIN_USDC || marginUsdc > m.maxMarginUsdc) revert InvalidMargin();
+        if (m.netPayoutUsdc >= int256(m.maxNetPayoutUsdc)) revert PayoutLimitReached();
+
+        // Set aside the largest win now, so that every winner can always be paid in full
+        uint256 reserve = maxPayout(marginUsdc);
+        if (totalReservedUsdc + reserve > totalVaultLiquidityUsdc) revert VaultFull();
+        totalReservedUsdc += reserve;
+        totalLockedMarginUsdc += marginUsdc;
 
         uint256 sizeUsd = marginUsdc * leverage;
-        (uint256 executionPrice, ) = getDynamicExecutionPrice(market, isLong, sizeUsd, oraclePrice);
-
-        if (isLong) {
-            require(executionPrice <= acceptablePrice, "SLIPPAGE_EXCEEDED");
-            m.longOpenInterestUsd += sizeUsd;
-        } else {
-            require(executionPrice >= acceptablePrice, "SLIPPAGE_EXCEEDED");
-            m.shortOpenInterestUsd += sizeUsd;
-        }
-
-        uint256 feeUsdc = (sizeUsd * TRADING_FEE_BPS) / BPS_DENOMINATOR;
-        uint256 netMargin = marginUsdc - feeUsdc;
-        totalVaultLiquidityUsdc += feeUsdc;
-        totalLockedMarginUsdc += netMargin;
-
-        require(usdc.transferFrom(msg.sender, address(this), marginUsdc), "MARGIN_TRANSFER_FAILED");
-
+        uint256 entryTime = _nextPriceTime(symbol);
         positionId = nextPositionId++;
         positions[positionId] = Position({
             id: positionId,
-            trader: msg.sender,
-            market: market,
+            trader: trader,
             isLong: isLong,
-            marginUsdc: netMargin,
-            leverage: leverage,
+            isOpen: true,
+            leverage: uint16(leverage), // At most MAX_LEVERAGE
+            entryTime: uint64(entryTime),
+            market: symbol,
+            marginUsdc: marginUsdc,
             sizeUsd: sizeUsd,
-            entryPrice: executionPrice,
-            openTimestamp: block.timestamp,
-            isOpen: true
+            entryPrice: 0, // Nobody can know it yet
+            exitTime: 0,
+            fallbackPrice: 0
         });
+        _openPositionIndex[positionId] = _openPositionIds[trader].length;
+        _openPositionIds[trader].push(positionId);
 
-        userPositionIds[msg.sender].push(positionId);
+        _pullUsdc(trader, marginUsdc);
+        emit PositionOpened(positionId, trader, symbol, isLong, marginUsdc, leverage, sizeUsd, entryTime);
+    }
 
-        emit PositionOpened(
-            positionId,
-            msg.sender,
-            market,
-            isLong,
-            netMargin,
-            leverage,
-            executionPrice
+    function _requestClose(Position storage pos) internal {
+        if (pos.exitTime != 0) return; // The first request counts
+        pos.exitTime = uint64(_nextPriceTime(pos.market));
+        // Fixed now, so that nobody can wait for a better one. A trade without an opening price gets its stake back
+        if (pos.entryPrice != 0) pos.fallbackPrice = markets[pos.market].lastPrice;
+        emit CloseRequested(pos.id, pos.trader, pos.exitTime);
+    }
+
+    /// @dev The second whose price a trade gets that is locked in now. If Ink's clock ever falls behind, the newest
+    ///      report this vault has seen still shows the time, and prices up to there may be known already.
+    function _nextPriceTime(bytes32 market) internal view returns (uint256) {
+        uint256 lastPriceAt = markets[market].lastPriceAt;
+        return (block.timestamp > lastPriceAt ? block.timestamp : lastPriceAt) + PRICE_DELAY;
+    }
+
+    function _openTrade(uint256 positionId) internal view returns (Position storage pos) {
+        pos = positions[positionId];
+        if (!pos.isOpen) revert PositionNotOpen();
+    }
+
+    function _pricedTrade(uint256 positionId) internal view returns (Position storage pos) {
+        pos = _openTrade(positionId);
+        if (pos.entryPrice == 0) revert NotPricedYet();
+    }
+
+    /// @dev Has a report checked and remembers its price if it is the newest.
+    function _readReport(bytes32 market, bytes calldata signedReport)
+        internal
+        returns (uint256 price, uint256 from, uint256 to)
+    {
+        Market storage m = markets[market];
+        if (m.maxLeverage == 0) revert UnknownMarket();
+        Report memory report = abi.decode(verifier.verify(signedReport, ""), (Report));
+        if (report.feedId != m.feedId) revert WrongReport();
+        // Less than one of our units, or absurdly much, is not a price
+        if (report.price < 1e12 || report.price > int192(uint192(type(uint128).max))) revert OraclePriceUnavailable();
+        price = uint256(int256(report.price)) / 1e12;
+        from = report.validFromTimestamp;
+        to = report.observationsTimestamp;
+        if (to > m.lastPriceAt) {
+            m.lastPrice = uint128(price);
+            m.lastPriceAt = uint64(to);
+        }
+    }
+
+    /// @dev Each second belongs to one report, so nobody can choose between prices here.
+    function _readReportFor(bytes32 market, bytes calldata signedReport, uint256 time)
+        internal
+        returns (uint256 price)
+    {
+        uint256 from;
+        uint256 to;
+        (price, from, to) = _readReport(market, signedReport);
+        if (time < from || time > to) revert WrongReport();
+    }
+
+    /// @dev A recent price from after the trade opened and before the second it closes at.
+    function _readReportDuring(Position storage pos, bytes calldata signedReport) internal returns (uint256 price) {
+        uint256 from;
+        uint256 to;
+        (price, from, to) = _readReport(pos.market, signedReport);
+        if (from <= pos.entryTime || (pos.exitTime != 0 && to >= pos.exitTime)) revert WrongReport();
+        _checkAge(to);
+    }
+
+    function _checkAge(uint256 to) internal view {
+        if (to + MAX_PRICE_AGE < block.timestamp) revert WrongReport();
+    }
+
+    /// @dev Pays the stake back with the win after the fee, or what is left of it after the loss.
+    function _closePosition(Position storage pos, uint256 price) internal returns (int256 pnlUsdc) {
+        _releasePosition(pos);
+        uint256 margin = pos.marginUsdc;
+        int256 rawPnl = _rawPnl(pos, price);
+
+        uint256 payout;
+        if (rawPnl > 0) {
+            uint256 profit = _min(uint256(rawPnl), margin * MAX_PROFIT_MULTIPLE);
+            uint256 win = profit - (profit * PROFIT_FEE_BPS) / BPS;
+            totalVaultLiquidityUsdc -= win; // Always there: it was set aside when the trade opened
+            pnlUsdc = int256(win);
+            payout = margin + win;
+        } else {
+            uint256 loss = _min(uint256(-rawPnl), margin);
+            totalVaultLiquidityUsdc += loss;
+            pnlUsdc = -int256(loss);
+            payout = margin - loss;
+        }
+        markets[pos.market].netPayoutUsdc += pnlUsdc;
+        if (payout > 0) _sendUsdc(pos.trader, payout);
+
+        emit PositionClosed(pos.id, pos.trader, pnlUsdc, price);
+    }
+
+    /// @dev Marks a trade closed and undoes exactly what _openPosition set aside.
+    function _releasePosition(Position storage pos) internal {
+        pos.isOpen = false;
+        totalLockedMarginUsdc -= pos.marginUsdc;
+        totalReservedUsdc -= maxPayout(pos.marginUsdc);
+
+        // Remove it from the trader's open list by moving the last entry into its place
+        uint256[] storage ids = _openPositionIds[pos.trader];
+        uint256 index = _openPositionIndex[pos.id];
+        uint256 lastId = ids[ids.length - 1];
+        ids[index] = lastId;
+        _openPositionIndex[lastId] = index;
+        ids.pop();
+        delete _openPositionIndex[pos.id];
+    }
+
+    function _checkTiming(uint256 signedAt) internal view {
+        if (signedAt > block.timestamp + MAX_DELAY) revert TooEarly();
+        if (block.timestamp > signedAt + MAX_DELAY) revert RequestExpired();
+    }
+
+    function _verifySignature(bytes32 hash, address signer, bytes calldata signature) internal pure {
+        if (signature.length != 65) revert InvalidSignature();
+        bytes32 r = bytes32(signature[0:32]);
+        bytes32 s = bytes32(signature[32:64]);
+        uint8 v = uint8(signature[64]);
+        if (v < 27) v += 27;
+        // A second valid form of the same signature is harmless: orders are tracked by hash, not by signature
+        address recovered = ecrecover(hash, v, r, s);
+        if (recovered == address(0) || recovered != signer) revert InvalidSignature();
+    }
+
+    function _pullUsdc(address from, uint256 amount) internal {
+        if (!usdc.transferFrom(from, address(this), amount)) revert UsdcTransferFailed();
+    }
+
+    function _sendUsdc(address to, uint256 amount) internal {
+        if (!usdc.transfer(to, amount)) revert UsdcTransferFailed();
+    }
+
+    /// @dev Profit or loss at this price, before the stake's limits and the fee. None if a price is missing, which can
+    ///      only happen without the engine: then the trader gets the stake back.
+    function _rawPnl(Position storage pos, uint256 price) internal view returns (int256) {
+        if (pos.entryPrice == 0 || price == 0) return 0;
+        int256 diff = int256(price) - int256(pos.entryPrice);
+        int256 pnl = (diff * int256(pos.sizeUsd)) / int256(pos.entryPrice);
+        return pos.isLong ? pnl : -pnl;
+    }
+
+    function _min(uint256 a, uint256 b) internal pure returns (uint256) {
+        return a < b ? a : b;
+    }
+
+    // ==========================================
+    // VIEWS
+    // ==========================================
+
+    /// @notice The most a trade with this stake can win, after the fee.
+    function maxPayout(uint256 marginUsdc) public pure returns (uint256) {
+        uint256 profit = marginUsdc * MAX_PROFIT_MULTIPLE;
+        return profit - (profit * PROFIT_FEE_BPS) / BPS;
+    }
+
+    function hashOrder(Order calldata order) public view returns (bytes32) {
+        bytes32 structHash = keccak256(
+            abi.encode(
+                ORDER_TYPEHASH,
+                order.trader,
+                keccak256(bytes(order.market)),
+                order.isLong,
+                order.marginUsdc,
+                order.leverage,
+                order.signedAt,
+                order.nonce
+            )
         );
+        return keccak256(abi.encodePacked("\x19\x01", DOMAIN_SEPARATOR, structHash));
     }
 
-    /**
-     * @notice Close position with Percolator-inspired "Junior PnL" Domain Firewall
-     */
-    function closePosition(
-        uint256 positionId,
-        uint256 currentOraclePrice
-    ) external nonReentrant verifySolvency returns (int256 netPnlUsdc) {
-        Position storage pos = positions[positionId];
-        require(pos.isOpen, "POSITION_NOT_OPEN");
-        require(pos.trader == msg.sender || msg.sender == owner, "UNAUTHORIZED");
-
-        pos.isOpen = false;
-        totalLockedMarginUsdc = totalLockedMarginUsdc.saturating_sub(pos.marginUsdc);
-
-        MarketState storage m = markets[pos.market];
-        MarketDomain storage domain = marketDomains[pos.market];
-
-        if (pos.isLong) {
-            m.longOpenInterestUsd -= pos.sizeUsd;
-        } else {
-            m.shortOpenInterestUsd -= pos.sizeUsd;
-        }
-
-        int256 rawPnl = _calculatePnl(pos, currentOraclePrice);
-
-        uint256 payoutUsdc;
-        if (rawPnl >= 0) {
-            uint256 requestedProfit = uint256(rawPnl);
-
-            // JUNIOR PnL CAP: Profit cannot exceed domain's allowable realizable capacity
-            uint256 availableDomainCap = domain.maxRealizablePnlCap;
-            if (domain.currentRealizedPnl > 0) {
-                availableDomainCap = availableDomainCap.saturating_sub(uint256(domain.currentRealizedPnl));
-            }
-
-            uint256 allowedProfit = requestedProfit;
-            if (allowedProfit > availableDomainCap) {
-                allowedProfit = availableDomainCap;
-                emit JuniorPnlCapped(pos.market, pos.trader, requestedProfit, allowedProfit, 0);
-            }
-
-            domain.currentRealizedPnl += int256(allowedProfit);
-            netPnlUsdc = int256(allowedProfit);
-
-            payoutUsdc = pos.marginUsdc + allowedProfit;
-            if (payoutUsdc > totalVaultLiquidityUsdc) {
-                payoutUsdc = totalVaultLiquidityUsdc;
-            }
-            totalVaultLiquidityUsdc = totalVaultLiquidityUsdc.saturating_sub(allowedProfit);
-        } else {
-            // Loss stays in the vault and bolsters domain reserves
-            uint256 loss = uint256(-rawPnl);
-            domain.currentRealizedPnl -= int256(loss);
-            netPnlUsdc = rawPnl;
-
-            if (loss >= pos.marginUsdc) {
-                payoutUsdc = 0;
-                totalVaultLiquidityUsdc += pos.marginUsdc;
-            } else {
-                payoutUsdc = pos.marginUsdc - loss;
-                totalVaultLiquidityUsdc += loss;
-            }
-        }
-
-        if (payoutUsdc > 0) {
-            require(usdc.transfer(pos.trader, payoutUsdc), "PAYOUT_TRANSFER_FAILED");
-        }
-
-        emit PositionClosed(positionId, pos.trader, netPnlUsdc, currentOraclePrice);
+    function hashClose(Close calldata close) public view returns (bytes32) {
+        bytes32 structHash = keccak256(abi.encode(CLOSE_TYPEHASH, close.trader, close.positionId, close.signedAt));
+        return keccak256(abi.encodePacked("\x19\x01", DOMAIN_SEPARATOR, structHash));
     }
 
-    /**
-     * @notice Liquidate undercollateralized position based on maintenance margin
-     */
-    function liquidatePosition(
-        uint256 positionId,
-        uint256 currentOraclePrice
-    ) public nonReentrant verifySolvency {
-        _executeLiquidation(positionId, currentOraclePrice, msg.sender);
-    }
-
-    /**
-     * @notice Liquidate undercollateralized position with atomic on-chain Pyth proof
-     */
-    function liquidatePositionWithPyth(
-        uint256 positionId,
-        bytes32 pythPriceFeedId,
-        bytes[] calldata priceUpdateData
-    ) external payable nonReentrant verifySolvency {
-        if (address(pyth) != address(0) && priceUpdateData.length > 0) {
-            uint256 fee = pyth.getUpdateFee(priceUpdateData);
-            require(msg.value >= fee, "INSUFFICIENT_PYTH_FEE");
-            pyth.updatePriceFeeds{value: fee}(priceUpdateData);
-        }
-
-        IPyth.Price memory p = pyth.getPriceNoOlderThan(pythPriceFeedId, 60);
-        require(p.price > 0, "INVALID_ORACLE_PRICE");
-        uint256 currentPrice = uint256(uint64(p.price)) * 1e10; // scale Pyth 8 decimals to 18 decimals
-
-        _executeLiquidation(positionId, currentPrice, msg.sender);
-    }
-
-    function _executeLiquidation(
-        uint256 positionId,
-        uint256 currentOraclePrice,
-        address liquidator
-    ) internal {
-        Position storage pos = positions[positionId];
-        require(pos.isOpen, "POSITION_NOT_OPEN");
-
-        int256 pnl = _calculatePnl(pos, currentOraclePrice);
-        int256 remainingMargin = int256(pos.marginUsdc) + pnl;
-        uint256 maintenanceThreshold = (pos.sizeUsd * MAINTENANCE_MARGIN_BPS) / BPS_DENOMINATOR;
-
-        require(remainingMargin <= int256(maintenanceThreshold), "POSITION_HEALTHY");
-
-        pos.isOpen = false;
-        totalLockedMarginUsdc = totalLockedMarginUsdc.saturating_sub(pos.marginUsdc);
-
-        MarketState storage m = markets[pos.market];
-        if (pos.isLong) {
-            m.longOpenInterestUsd -= pos.sizeUsd;
-        } else {
-            m.shortOpenInterestUsd -= pos.sizeUsd;
-        }
-
-        uint256 liquidatorReward = 2 * 1e6;
-        if (remainingMargin > int256(liquidatorReward)) {
-            liquidatorReward = uint256(remainingMargin) / 20;
-        } else if (remainingMargin <= 0) {
-            liquidatorReward = 0;
-        }
-
-        uint256 vaultKeeps = pos.marginUsdc.saturating_sub(liquidatorReward);
-        totalVaultLiquidityUsdc += vaultKeeps;
-
-        if (liquidatorReward > 0) {
-            require(usdc.transfer(liquidator, liquidatorReward), "REWARD_TRANSFER_FAILED");
-        }
-
-        emit PositionLiquidated(positionId, pos.trader, liquidator, currentOraclePrice);
-    }
-
-    function getDynamicExecutionPrice(
-        bytes32 market,
-        bool isLong,
-        uint256 orderSizeUsd,
-        uint256 oraclePrice
-    ) public view returns (uint256 executionPrice, uint256 spreadBps) {
-        MarketState storage m = markets[market];
-        spreadBps = m.baseSpreadBps;
-
-        if (totalVaultLiquidityUsdc > 0) {
-            int256 oiDelta = int256(m.longOpenInterestUsd) - int256(m.shortOpenInterestUsd);
-            int256 skewBps = (oiDelta * int256(15)) / int256(totalVaultLiquidityUsdc);
-
-            if (isLong) {
-                if (skewBps > 0) spreadBps += uint256(skewBps);
-            } else {
-                if (skewBps < 0) spreadBps += uint256(-skewBps);
-            }
-
-            uint256 sizeImpactBps = (orderSizeUsd * 20) / totalVaultLiquidityUsdc;
-            spreadBps += sizeImpactBps;
-        }
-
-        if (spreadBps > 100) spreadBps = 100;
-        uint256 spreadAmount = (oraclePrice * spreadBps) / BPS_DENOMINATOR;
-        executionPrice = isLong ? oraclePrice + spreadAmount : oraclePrice - spreadAmount;
-    }
-
-    /**
-     * @notice Percolator-inspired Solvency Invariant Check
-     * @dev Asserts that total available vault assets >= locked margin obligations
-     */
-    function checkSolvencyInvariant() public view returns (bool isSolvent, uint256 totalAssets, uint256 totalLiabilities) {
-        totalAssets = totalVaultLiquidityUsdc;
-        totalLiabilities = totalLockedMarginUsdc;
-        isSolvent = totalAssets >= totalLiabilities;
-    }
-
-    function _calculatePnl(Position memory pos, uint256 currentPrice) internal pure returns (int256) {
-        if (pos.isLong) {
-            if (currentPrice >= pos.entryPrice) {
-                uint256 diff = currentPrice - pos.entryPrice;
-                return int256((diff * pos.sizeUsd) / pos.entryPrice);
-            } else {
-                uint256 diff = pos.entryPrice - currentPrice;
-                return -int256((diff * pos.sizeUsd) / pos.entryPrice);
-            }
-        } else {
-            if (currentPrice <= pos.entryPrice) {
-                uint256 diff = pos.entryPrice - currentPrice;
-                return int256((diff * pos.sizeUsd) / pos.entryPrice);
-            } else {
-                uint256 diff = currentPrice - pos.entryPrice;
-                return -int256((diff * pos.sizeUsd) / pos.entryPrice);
-            }
+    function getOpenPositions(address trader) external view returns (Position[] memory open) {
+        uint256[] storage ids = _openPositionIds[trader];
+        open = new Position[](ids.length);
+        for (uint256 i = 0; i < ids.length; i++) {
+            open[i] = positions[ids[i]];
         }
     }
 
-    function setSequencer(address _sequencer) external onlyOwner {
-        sequencer = _sequencer;
-    }
-
-    function transferOwnership(address _newOwner) external onlyOwner {
-        require(_newOwner != address(0), "INVALID_OWNER");
-        owner = _newOwner;
-    }
-
-    function addMarket(
-        bytes32 symbol,
-        uint256 maxOi,
-        uint256 maxLev,
-        uint256 domainInsuranceUsdc,
-        uint256 maxRealizablePnlCap
-    ) external onlyOwner {
-        _initMarketAndDomain(symbol, maxOi, maxLev, domainInsuranceUsdc, maxRealizablePnlCap);
+    /// @notice The vault holds every open stake plus its own money, and its own money covers every possible win.
+    function checkSolvencyInvariant()
+        public
+        view
+        returns (bool isSolvent, uint256 totalAssets, uint256 totalLiabilities)
+    {
+        totalAssets = usdc.balanceOf(address(this));
+        totalLiabilities = totalVaultLiquidityUsdc + totalLockedMarginUsdc;
+        isSolvent = totalAssets >= totalLiabilities && totalVaultLiquidityUsdc >= totalReservedUsdc;
     }
 }
-
-library Math {
-    function saturating_sub(uint256 a, uint256 b) internal pure returns (uint256) {
-        return a > b ? a - b : 0;
-    }
-}
-using Math for uint256;
