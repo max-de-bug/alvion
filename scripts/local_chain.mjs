@@ -1,5 +1,6 @@
 // A local chain that works like Ink: a block every second, Multicall3 and a USDC like Circle's.
-// Used by `npm run dev:local` and `npm run test:settlement`. Needs Foundry (anvil and forge), and Rust for the engine.
+// Used by `npm run dev:local`, `npm run test:settlement` and `npm run test:launchpad`. Needs Foundry (anvil and forge),
+// and Rust for the engine.
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import net from "node:net";
@@ -35,7 +36,7 @@ const compiled = (name) => {
   return { abi, bytecode: bytecode.object, code: deployedBytecode.object };
 };
 
-const freePort = () =>
+export const freePort = () =>
   new Promise((resolve, reject) => {
     const server = net.createServer().once("error", reject).listen(0, "127.0.0.1", () => {
       const { port } = server.address();

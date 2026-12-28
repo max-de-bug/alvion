@@ -25,3 +25,30 @@ export function readUsd(text: string) {
   const amount = text.trim().replace(/^\$/, "").replace(",", ".");
   return /^\d+(\.\d{0,2})?$/.test(amount) ? Number(amount) : null;
 }
+
+/** A coin's price. Most cost a tiny part of a cent, so this shows three digits after the zeros: $0.00000512. */
+export function formatSmallPrice(value: number) {
+  if (!(value > 0)) return "—";
+  if (value >= 1) return formatUsd(value);
+  const decimals = Math.min(18, 2 - Math.floor(Math.log10(value)));
+  return `$${value.toFixed(decimals)}`;
+}
+
+/** A number of coins, short: 1.23M. */
+export const formatCoins = (value: number) =>
+  value.toLocaleString("en-US", value < 1000 ? { maximumFractionDigits: 2 } : { notation: "compact", maximumFractionDigits: 2 });
+
+/** A larger amount, short: $12.3K. */
+export const formatShortUsd = (value: number) =>
+  value < 1000
+    ? formatUsd(value)
+    : value.toLocaleString("en-US", { style: "currency", currency: "USD", notation: "compact", maximumFractionDigits: 2 });
+
+/** How long ago, short: "5m". */
+export function formatAge(ms: number) {
+  const minutes = Math.floor(ms / 60_000);
+  if (minutes < 1) return "now";
+  if (minutes < 60) return `${minutes}m`;
+  const hours = Math.floor(minutes / 60);
+  return hours < 24 ? `${hours}h` : `${Math.floor(hours / 24)}d`;
+}

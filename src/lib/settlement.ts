@@ -21,6 +21,10 @@ export interface SettlementConfig {
   explorerUrl: string;
   vault: Address;
   usdc: Address;
+  /** Where coins are launched. A vault can do without. */
+  launchpad?: Address | null;
+  /** Those of earlier vaults. Their coins can only be sold. */
+  oldLaunchpads?: Address[];
   markets: Record<string, MarketLimits>;
 }
 
@@ -112,13 +116,13 @@ export interface OrderMessage {
 type Deployment = Pick<SettlementConfig, "chainId" | "vault" | "usdc">;
 
 export const vaultDomain = ({ chainId, vault }: Pick<Deployment, "chainId" | "vault">) =>
-  ({ name: "Alvion Perpetuals", version: "3", chainId, verifyingContract: vault }) as const;
+  ({ name: "Alvion Perpetuals", version: "4", chainId, verifyingContract: vault }) as const;
 
 export const usdcDomain = ({ chainId, usdc }: Pick<Deployment, "chainId" | "usdc">) =>
   ({ name: "USDC", version: "2", chainId, verifyingContract: usdc }) as const;
 
 export const vaultAbi = parseAbi([
-  "struct Position { uint256 id; address trader; bool isLong; bool isOpen; uint16 leverage; uint64 entryTime; bytes32 market; uint256 marginUsdc; uint256 sizeUsd; uint256 entryPrice; uint64 exitTime; uint128 fallbackPrice; }",
+  "struct Position { uint256 id; address trader; bool isLong; bool isOpen; uint16 leverage; uint64 entryTime; bytes32 market; uint256 marginUsdc; uint256 sizeUsd; uint256 entryPrice; uint64 exitTime; uint128 fallbackPrice; uint8 profitMultiple; }",
   "function getOpenPositions(address trader) view returns (Position[])",
   "function totalVaultLiquidityUsdc() view returns (uint256)",
   "function totalReservedUsdc() view returns (uint256)",
@@ -178,12 +182,12 @@ export const maxPayback = (marginUsdc: number) => marginUsdc * (1 + MAX_PROFIT_M
  * What the trader gets back if the trade closes at this price, as the contract pays it: the stake plus the win
  * after the fee, or what the loss left of the stake.
  */
-export function tradeResult(trade: Trade, price: number): { pnlUsdc: number; paybackUsdc: number } {
+export function tradeResult(trade: Trade, price: number, profitMultiple = MAX_PROFIT_MULTIPLE): { pnlUsdc: number; paybackUsdc: number } {
   const move = ((price - trade.entryPrice) / trade.entryPrice) * (trade.isLong ? 1 : -1);
   const raw = move * trade.marginUsdc * trade.leverage;
   const pnlUsdc =
     raw > 0
-      ? Math.min(raw, trade.marginUsdc * MAX_PROFIT_MULTIPLE) * (1 - PROFIT_FEE)
+      ? Math.min(raw, trade.marginUsdc * profitMultiple) * (1 - PROFIT_FEE)
       : -Math.min(-raw, trade.marginUsdc);
   return { pnlUsdc, paybackUsdc: trade.marginUsdc + pnlUsdc };
 }

@@ -1,6 +1,6 @@
 import { create } from "zustand";
 
-export type ActiveTab = "trade" | "vault" | "docs";
+export type ActiveTab = "trade" | "launchpad" | "vault" | "docs";
 
 export interface Notification {
   text: string;

@@ -13,13 +13,14 @@ use axum::{
 use error::EngineError;
 use serde::Serialize;
 use settlement::api::{CloseRequest, PermitRequest, TradeRequest, WithdrawRequest};
+use settlement::coins::{BuyRequest, LaunchRequest, SellRequest};
 use settlement::{Deployment, Settlement};
 use std::sync::Arc;
 
 type App = Arc<Settlement>;
 
-/// Only the website talks to the engine, from the same machine.
-const ADDRESS: &str = "127.0.0.1:8080";
+/// ENGINE_PORT may name another one.
+const PORT: &str = "8080";
 
 #[tokio::main]
 async fn main() {
@@ -39,17 +40,22 @@ async fn main() {
         .route("/api/settlement/close", post(close))
         .route("/api/settlement/permit", post(permit))
         .route("/api/settlement/withdraw", post(withdraw))
+        .route("/api/coins/launch", post(launch_coin))
+        .route("/api/coins/buy", post(buy_coin))
+        .route("/api/coins/sell", post(sell_coin))
         // No CORS: browsers talk to the website, and only the website talks to the engine
         .with_state(settlement.clone());
 
-    let listener = match tokio::net::TcpListener::bind(ADDRESS).await {
+    // Only the website talks to the engine, from the same machine
+    let address = format!("127.0.0.1:{}", std::env::var("ENGINE_PORT").unwrap_or_else(|_| PORT.to_string()));
+    let listener = match tokio::net::TcpListener::bind(&address).await {
         Ok(listener) => listener,
         Err(e) => {
-            eprintln!("❌ Cannot listen on {ADDRESS}: {e}. Is another engine running?");
+            eprintln!("❌ Cannot listen on {address}: {e}. Is another engine running?");
             std::process::exit(1);
         }
     };
-    println!("⚡ Engine listening on http://{ADDRESS}");
+    println!("⚡ Engine listening on http://{address}");
     // Stops taking requests, and lets the ones that came in finish
     if let Err(e) = axum::serve(listener, app).with_graceful_shutdown(stop_signal()).await {
         eprintln!("❌ The server failed: {e}");
@@ -140,6 +146,18 @@ async fn permit(State(app): State<App>, Json(request): Json<PermitRequest>) -> R
 
 async fn withdraw(State(app): State<App>, Json(request): Json<WithdrawRequest>) -> Response {
     respond(app.withdraw(request).await)
+}
+
+async fn launch_coin(State(app): State<App>, Json(request): Json<LaunchRequest>) -> Response {
+    respond(app.launch_coin(request).await)
+}
+
+async fn buy_coin(State(app): State<App>, Json(request): Json<BuyRequest>) -> Response {
+    respond(app.buy_coin(request).await)
+}
+
+async fn sell_coin(State(app): State<App>, Json(request): Json<SellRequest>) -> Response {
+    respond(app.sell_coin(request).await)
 }
 
 /// `{ success: true, ...result }`, or `{ success: false, error, error_code }`.

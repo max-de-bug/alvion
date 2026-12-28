@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { TRANSACTION_TIMEOUT_MS, forwardToEngine } from "@/lib/engine";
+import { readJson } from "@/lib/requests";
 
 // Closing and withdrawing work from every country: nobody's money is ever locked in
 const ACTIONS = ["close", "permit", "withdraw"];
@@ -11,7 +12,7 @@ export async function POST(req: NextRequest, ctx: { params: Promise<{ action: st
   if (!ACTIONS.includes(action)) {
     return NextResponse.json({ success: false, error: "Not found" }, { status: 404 });
   }
-  const body = await req.json().catch(() => null);
+  const body = await readJson(req);
   if (!body) return NextResponse.json({ success: false, error: "The request is not valid JSON" }, { status: 400 });
   return forwardToEngine(`/api/settlement/${action}`, { method: "POST", body, timeoutMs: TRANSACTION_TIMEOUT_MS });
 }

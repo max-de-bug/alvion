@@ -50,7 +50,7 @@ export function useTrading() {
   const { address, privateKey, isBackedUp, resetWallet, importWallet: replaceWallet } = wallet;
   const {
     config, status, isEngineOffline, chainAheadMs, client, account, prices, placeTrade, closeTrade, outcomeOf, requestClose,
-    forceClose, withdraw,
+    forceClose, withdraw, chainTime, sendFromWallet,
   } = useSettlement(address, privateKey);
   const { data: vault, isError: isVaultUnavailable } = useVaultState(config, client);
   const trades = account?.trades ?? NO_TRADES;
@@ -235,6 +235,11 @@ export function useTrading() {
     isRegionBlocked: !!status?.regionBlocked,
     vault,
     isVaultUnavailable,
+
+    // For the launchpad
+    client,
+    chainTime,
+    sendFromWallet,
 
     // The next trade
     markets,

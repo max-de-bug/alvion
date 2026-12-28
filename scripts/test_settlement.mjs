@@ -11,8 +11,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createWalletClient, http, parseSignature } from "viem";
-import { deploy } from "./deploy_ink.mjs";
-import { account, engineBinary, privateKey, root, startLocalChain } from "./local_chain.mjs";
+import { deploy, retire } from "./deploy_ink.mjs";
+import { account, engineBinary, freePort, privateKey, root, startLocalChain } from "./local_chain.mjs";
 import { servePrices } from "./prices.mjs";
 import {
   CLOSE_TYPES, ORDER_TYPES, PERMIT_TYPES, WITHDRAW_TYPES, fromUnits, liquidationPrice, maxWinPrice, toUnits, tradeResult,
@@ -24,7 +24,8 @@ const temp = fs.mkdtempSync(path.join(os.tmpdir(), "alvion-test-"));
 const processes = [];
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-const ENGINE = "http://127.0.0.1:8080";
+const ENGINE_PORT = await freePort(); // So that tests can run at the same time, and next to a local site
+const ENGINE = `http://127.0.0.1:${ENGINE_PORT}`;
 const BTC = {
   maxLeverage: 1000, maxBetUsd: 100, maxNetPayoutUsd: 100_000,
 };
@@ -65,7 +66,6 @@ async function api(route, body) {
 }
 
 async function main() {
-  await assert.rejects(fetch(ENGINE), "Port 8080 is in use. Stop the engine that is running there first");
   const engineBin = engineBinary();
 
   // --- A local chain that looks like Ink ---
@@ -112,7 +112,9 @@ async function main() {
   await startBlocks();
 
   // --- The real engine ---
-  const env = { ...process.env, ALVION_DEPLOYMENT: file, SEQUENCER_PRIVATE_KEY: privateKey(engineAccount), INK_RPC_URL: rpcUrl };
+  const env = {
+    ...process.env, ALVION_DEPLOYMENT: file, SEQUENCER_PRIVATE_KEY: privateKey(engineAccount), INK_RPC_URL: rpcUrl, ENGINE_PORT,
+  };
   const startEngine = async () => {
     const engine = start(engineBin, [], { env });
     await until("the engine starts", () => {
@@ -163,6 +165,7 @@ async function main() {
 
   assert.equal((await trade(alice)).error_code, "APPROVAL_NEEDED");
   assert.ok((await permit(alice)).success);
+  assert.equal((await permit(alice)).error_code, "TOO_SOON"); // The engine pays the gas
   assert.equal(await node.getTransactionCount({ address: alice.address }), 0);
   passed("a trader without gas can approve USDC");
 
@@ -210,8 +213,10 @@ async function main() {
 
   setBtcPrice(100_100);
   assert.equal((await closeTrade(alice, long.id, bob)).error_code, "INVALID_SIGNATURE");
-  const closed = await closeTrade(alice, long.id);
-  assert.ok(closed.success, JSON.stringify(closed));
+  const replies = await Promise.all([closeTrade(alice, long.id), closeTrade(alice, long.id)]);
+  assert.ok(replies.some((reply) => reply.error_code === "ALREADY_CLOSING"), JSON.stringify(replies));
+  const closed = replies.find((reply) => reply.success);
+  assert.ok(closed, JSON.stringify(replies));
   assert.equal(closed.exitPrice, 100_100e6);
   const expected = tradeResult({ isLong: true, entryPrice: 100_050, leverage: 1000, marginUsdc: 100 }, 100_100);
   assert.ok(Math.abs(fromUnits(BigInt(closed.pnlUsdc)) - expected.pnlUsdc) < 0.001, `${closed.pnlUsdc} ${expected.pnlUsdc}`);
@@ -268,8 +273,8 @@ async function main() {
   assert.ok(withdrawal.success, withdrawal.error);
   assert.deepEqual([await balance(elsewhere), await balance(bob.address)], [50, 840]);
   assert.equal(await node.getTransactionCount({ address: bob.address }), 0);
-  assert.equal((await api("/api/settlement/withdraw", withdrawal.request)).success, false);
-  passed("a trader can withdraw without gas, but not twice");
+  assert.equal((await api("/api/settlement/withdraw", withdrawal.request)).error_code, "TOO_SOON");
+  passed("a trader can withdraw without gas");
 
   // Before the market closes, so that a trade is there for later
   const openAgain = async () => {
@@ -300,6 +305,11 @@ async function main() {
   await until("Carol's trade is settled", async () => (await positionsOf(carol)).length === 0);
   await until("trading goes on", async () => (await api("/api/settlement")).pricesAreFresh);
   passed("without prices nothing trades, and what was locked in is settled when they are back");
+
+  // More than 10 seconds after the withdrawal
+  assert.equal((await api("/api/settlement/withdraw", withdrawal.request)).error_code, "NOT_DONE");
+  assert.equal(await balance(elsewhere), 50);
+  passed("a withdrawal can't be carried out a second time");
 
   await stopEngine(engine);
   assert.match(engine.output, /Stopped/);
@@ -348,6 +358,23 @@ async function main() {
   const [event] = await node.getContractEvents({ address: vault, abi: vaultAbi, eventName: "PositionClosed", args: { positionId: BigInt(fifth.positionId) }, fromBlock: 0n });
   assert.equal(event.args.exitPrice, toUnits(101_000));
   passed("after the engine was away, a trade still closes at the price of the second it was locked in for");
+
+  // Another vault is to take this one's place. It has to wait for the trades that are open
+  const sixth = await trade(alice, { margin: 10, leverage: 10 });
+  assert.ok(sixth.success, JSON.stringify(sixth));
+  const replace = () => retire({ config: options.config, previous: deployment, artifact: options.artifact, account: owner, log: () => {} });
+  const [ownersBefore, inVault] = [await balance(owner.address), fromUnits(await vaultRead("totalVaultLiquidityUsdc"))];
+  await assert.rejects(replace(), /bets of 10 USDC are still open/);
+  const back = (await balance(owner.address)) - ownersBefore;
+  // The most that Alice can win stays there. Shares are rounded, to a millionth of a dollar or two
+  assert.ok(Math.abs(back - (inVault - 90)) < 0.00001, `${back} of ${inVault}`);
+  await until("the market closes", async () => (await api("/api/settlement")).config.markets.BTC.isActive === false);
+  assert.equal((await trade(dave, { margin: 1 })).error_code, "MARKET_CLOSED");
+  assert.ok((await closeTrade(alice, sixth.positionId)).success);
+  assert.deepEqual(await replace(), []);
+  assert.deepEqual(await vaultRead("checkSolvencyInvariant"), [true, 0n, 0n]);
+  assert.deepEqual(await replace(), []); // Nothing is left to do
+  passed("a vault that is replaced takes no new trades, waits for the open ones, and gives the owner's money back");
 
   anvil.kill();
   await until("trading stops", async () => (await api("/api/settlement")).pricesAreFresh === false, 30);

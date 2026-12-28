@@ -2,7 +2,10 @@
 
 import React, { Suspense, useState, useSyncExternalStore } from "react";
 import dynamic from "next/dynamic";
+import { useSearchParams } from "next/navigation";
+import { useLaunchpad } from "@/hooks/useLaunchpad";
 import { useTrading } from "@/hooks/useTrading";
+import type { ActiveTab } from "@/stores/useTradingStore";
 import {
   EngineConnecting,
   EngineOfflineNotice,
@@ -16,6 +19,7 @@ import { formatPrice } from "@/lib/format";
 
 // Loaded when they are opened, so that the trading screen comes up first
 const VaultTab = dynamic(() => import("@/components/trading/portfolio/VaultTab").then((m) => m.VaultTab), { ssr: false });
+const LaunchpadTab = dynamic(() => import("@/components/trading/launchpad/LaunchpadTab").then((m) => m.LaunchpadTab), { ssr: false });
 const HowItWorks = dynamic(() => import("@/components/trading/portfolio/HowItWorks").then((m) => m.HowItWorks), {
   ssr: false,
 });
@@ -37,6 +41,19 @@ export default function Home() {
 function TradingPage() {
   const t = useTrading();
   const [accountTab, setAccountTab] = useState<"deposit" | "account" | null>(null);
+  // Every coin has a link of its own: /?coin=0x...
+  const openCoin = useSearchParams().get("coin");
+  const activeTab: ActiveTab = openCoin ? "launchpad" : t.activeTab;
+  const launchpad = useLaunchpad({ ...t, config: t.settlement, isShown: activeTab === "launchpad" });
+
+  const setOpenCoin = (coin: string | null) => {
+    t.setActiveTab("launchpad"); // Where the browser's back button leads
+    window.history.pushState(null, "", coin ? `/?coin=${coin}` : "/");
+  };
+  const openTab = (tab: ActiveTab) => {
+    t.setActiveTab(tab);
+    if (openCoin) window.history.pushState(null, "", "/");
+  };
 
   if (!t.settlement) return <EngineConnecting isOffline={t.isEngineOffline} />;
   const settlement = t.settlement;
@@ -45,8 +62,8 @@ function TradingPage() {
   return (
     <div className="min-h-screen bg-[var(--bg)] text-[var(--t1)] flex flex-col font-sans selection:bg-[#4ECCA3] selection:text-black">
       <TradingHeader
-        activeTab={t.activeTab}
-        setActiveTab={t.setActiveTab}
+        activeTab={activeTab}
+        setActiveTab={openTab}
         settlement={settlement}
         walletBalance={t.walletBalance}
         alias={t.alias}
@@ -56,7 +73,7 @@ function TradingPage() {
       <NotificationToast notification={t.notification} />
 
       <main className="flex-1 flex flex-col min-w-0">
-        {t.activeTab === "trade" ? (
+        {activeTab === "trade" ? (
           <div className="flex-1 grid gap-3 p-3 lg:grid-cols-[minmax(0,1fr)_380px]">
             <section aria-label="Price" className="flex flex-col gap-3 min-w-0">
               <CoinPicker markets={t.markets} selected={t.market?.symbol} onSelect={t.setMarket} />
@@ -116,7 +133,27 @@ function TradingPage() {
               )}
             </aside>
           </div>
-        ) : t.activeTab === "vault" ? (
+        ) : activeTab === "launchpad" ? (
+          <div className="p-3 max-w-7xl mx-auto w-full">
+            <Suspense fallback={<p className="p-8 text-center text-xs text-[var(--t3)]">Loading the launchpad...</p>}>
+              <LaunchpadTab
+                launchpad={launchpad}
+                settlement={settlement}
+                client={t.client}
+                markets={t.markets}
+                prices={t.prices}
+                address={t.address}
+                walletBalance={t.walletBalance}
+                chainAheadMs={t.chainAheadMs}
+                isEngineOffline={t.isEngineOffline}
+                isRegionBlocked={t.isRegionBlocked}
+                openCoin={openCoin}
+                onOpenCoin={setOpenCoin}
+                onDeposit={() => setAccountTab("deposit")}
+              />
+            </Suspense>
+          </div>
+        ) : activeTab === "vault" ? (
           <div className="p-3 max-w-7xl mx-auto w-full">
             <Suspense fallback={<p className="p-8 text-center text-xs text-[var(--t3)]">Loading the vault...</p>}>
               <VaultTab
@@ -136,7 +173,7 @@ function TradingPage() {
         )}
       </main>
 
-      <TradingFooter onOpenTab={t.setActiveTab} settlementName={settlement.chainName} />
+      <TradingFooter onOpenTab={openTab} hasLaunchpad={!!settlement.launchpad} settlementName={settlement.chainName} />
 
       {accountTab && (
         <AccountModal

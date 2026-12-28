@@ -40,6 +40,22 @@ contract LiquidityTest is TestBase {
         open(BOB_KEY, false, 10 * USD, 10); // 90 more still fits
     }
 
+    /// @dev The last safety net. If USDC ever went missing, no more of it could leave the vault.
+    function test_NothingMovesWhileUsdcIsMissing() public {
+        uint256 id = open(ALICE_KEY, true, 10 * USD, 10);
+        askToClose(ALICE_KEY, id);
+        wait(vault.PRICE_DELAY());
+        bytes memory signedReport = report("BTC");
+        vm.mockCall(address(usdc), abi.encodeCall(usdc.balanceOf, (address(vault))), abi.encode(VAULT_SEED - 1));
+        vm.expectRevert(IAlvionVault.SolvencyInvariantViolated.selector);
+        vault.settleClose(id, signedReport);
+        vm.expectRevert(IAlvionVault.SolvencyInvariantViolated.selector);
+        vault.withdrawLiquidity(1);
+
+        vm.clearMockedCalls();
+        vault.settleClose(id, signedReport);
+    }
+
     function test_AFormerOwnerKeepsTheirShares() public {
         vault.transferOwnership(bob);
         vault.withdrawLiquidity(vault.lpShares(lp));

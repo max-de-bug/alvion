@@ -3,24 +3,29 @@
 import React from "react";
 import { MessageSquareText, ShieldCheck } from "lucide-react";
 import { AlvionBirdLogo } from "@/components/brand/AlvionBirdLogo";
+import type { ActiveTab } from "@/stores/useTradingStore";
 
 interface TradingFooterProps {
-  onOpenTab: (tab: "vault" | "docs") => void;
+  onOpenTab: (tab: ActiveTab) => void;
+  hasLaunchpad: boolean;
   /** The chain that trades settle on. */
   settlementName: string;
 }
 
 export const TradingFooter = React.memo<TradingFooterProps>(function TradingFooter({
   onOpenTab,
+  hasLaunchpad,
   settlementName,
 }) {
+  // On a phone these are the only way between the pages
+  const links: [ActiveTab, string][] = [["trade", "Trade"], ["launchpad", "Launchpad"], ["vault", "Vault"], ["docs", "How it works"]];
   return (
     <footer
       role="contentinfo"
       className="flex items-center justify-between gap-4 mx-3 mb-3 px-5 py-3 rounded-none border border-[var(--border)] bg-[var(--surface)] text-[var(--t1)] select-none"
     >
       {/* Left: Brand & chain */}
-      <div className="flex items-center gap-3">
+      <div className="flex flex-wrap items-center gap-3">
         <div className="flex items-center gap-2">
           <AlvionBirdLogo size={18} variant="light" className="opacity-90" />
           <span className="text-[12px] font-semibold tracking-[-0.01em] text-[var(--t1)]">
@@ -36,7 +41,7 @@ export const TradingFooter = React.memo<TradingFooterProps>(function TradingFoot
           <span>{settlementName}</span>
         </div>
 
-        {([["vault", "Vault"], ["docs", "How it works"]] as const).map(([tab, label]) => (
+        {links.filter(([tab]) => tab !== "launchpad" || hasLaunchpad).map(([tab, label]) => (
           <React.Fragment key={tab}>
             <span className="hidden md:inline text-[var(--border-strong)]">|</span>
             <button

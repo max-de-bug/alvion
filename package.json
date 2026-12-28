@@ -16,13 +16,16 @@
     "prices:mainnet": "node scripts/prices.mjs ink-mainnet",
     "test:amounts": "node scripts/format.test.mjs",
     "test:prices": "node scripts/quotes.test.mjs",
-    "test:settlement": "node scripts/test_settlement.mjs"
+    "test:coins": "node scripts/coins.test.mjs",
+    "test:settlement": "node scripts/test_settlement.mjs",
+    "test:launchpad": "node scripts/test_launchpad.mjs"
   },
   "dependencies": {
     "@number-flow/react": "^0.6.2",
     "@tanstack/react-query": "^5.107.1",
     "lucide-react": "^1.73.0",
     "next": "16.4.6",
+    "obscenity": "0.4.6",
     "react": "19.3.0",
     "react-dom": "19.3.0",
     "viem": "^2.57.20",

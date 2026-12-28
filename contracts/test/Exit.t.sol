@@ -120,7 +120,7 @@ contract ExitTest is TestBase {
         setPrice("BTC", exitPrice);
         int256 pnl = close(ALICE_KEY, id);
 
-        assertTrue(pnl >= -int256(marginUsdc) && pnl <= int256(vault.maxPayout(marginUsdc)), "result out of its limits");
+        assertTrue(pnl >= -int256(marginUsdc) && pnl <= int256(vault.maxPayout(marginUsdc, 10)), "result out of its limits");
         assertFullyAccounted();
         assertEq(vault.totalLockedMarginUsdc(), 0, "stake left behind");
         assertEq(vault.totalReservedUsdc(), 0, "money still set aside");

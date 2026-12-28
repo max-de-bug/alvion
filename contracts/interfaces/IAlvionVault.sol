@@ -19,9 +19,19 @@ interface IAlvionVault {
         uint256 marginUsdc; // The trader's stake: the most they can lose
         uint256 sizeUsd; // marginUsdc * leverage
         uint256 entryPrice; // 0 until setEntryPrice
-        // These two share one storage slot
+        // These three share one storage slot
         uint64 exitTime; // The second whose price it closes at. 0 until its trader asks to close
         uint128 fallbackPrice; // For forceClose: the vault's newest price at that moment. 0 if the trade had none itself
+        uint8 profitMultiple; // It is paid out once it has won this many times its stake, before the fee
+    }
+
+    /// @dev What to trade, whoever wants it.
+    struct Terms {
+        bytes32 market;
+        bool isLong;
+        uint256 marginUsdc;
+        uint256 leverage;
+        uint256 profitMultiple; // 1 to MAX_PROFIT_MULTIPLE. With less, the vault has to set less aside
     }
 
     struct Market {
@@ -54,6 +64,7 @@ interface IAlvionVault {
     error MarketInactive();
     error InvalidLeverage();
     error InvalidMargin(); // Below MIN_MARGIN_USDC or above the market's largest stake
+    error InvalidProfitMultiple();
     error InvalidLimit();
     error PayoutLimitReached(); // Traders won too much in this market. The owner has to look at it
     error VaultFull(); // The vault can't set aside this trade's largest possible win
@@ -139,5 +150,40 @@ interface IAlvionVault {
 
     function getOpenPositions(address trader) external view returns (Position[] memory);
 
+    function isOpen(uint256 positionId) external view returns (bool);
+
+    /// @notice The most a trade with this stake can win, after the fee. The vault sets it aside while the trade is open.
+    function maxPayout(uint256 marginUsdc, uint256 profitMultiple) external pure returns (uint256);
+
+    function totalVaultLiquidityUsdc() external view returns (uint256);
+
+    function totalReservedUsdc() external view returns (uint256);
+
+    /// @dev The fields of Market.
+    function markets(bytes32 market)
+        external
+        view
+        returns (
+            bool isActive,
+            bytes32 feedId,
+            uint256 maxLeverage,
+            uint256 maxMarginUsdc,
+            uint256 maxNetPayoutUsdc,
+            int256 netPayoutUsdc,
+            uint128 lastPrice,
+            uint64 lastPriceAt
+        );
+
     function checkSolvencyInvariant() external view returns (bool isSolvent, uint256 totalAssets, uint256 totalLiabilities);
+}
+
+/**
+ * @title IContractTrader
+ * @notice A contract that trades with its own money, such as a coin of the launchpad.
+ * @dev It can't sign trades like a person, so the vault asks it. It must let the vault take the stake, which is paid back
+ *      to it with a plain transfer when the trade ends.
+ */
+interface IContractTrader {
+    /// @notice The vault is about to open the trade `positionId` for this contract. Reverts if it wants none now.
+    function nextTrade(uint256 positionId) external returns (IAlvionVault.Terms memory);
 }

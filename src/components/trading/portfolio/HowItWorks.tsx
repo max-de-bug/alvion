@@ -7,6 +7,7 @@ import {
   maxWinMove,
 } from "@/lib/settlement";
 import { formatPercent, formatUsd } from "@/lib/format";
+import { ALVION_SHARE, CREATOR_SHARE, LAUNCH_FEE_USDC, MAX_FEE_BPS, MIN_FEE_BPS, MIN_STAKE_USDC, TRADE_SHARE, formatFee } from "@/lib/launchpad";
 
 const percent = (share: number) => `${Math.round(share * 100)}%`;
 
@@ -73,10 +74,30 @@ export const HowItWorks: React.FC<{ settlement: SettlementConfig }> = ({ settlem
 
         <Section title="Fees">
           <p>
-            Alvion keeps {percent(PROFIT_FEE)} of what a trade wins. A trade that loses pays nothing extra. There are no
+            Alvion keeps {percent(PROFIT_FEE)} of what a trade wins. A trade that loses pays nothing extra. Trades have no
             other fees, and you pay no gas: Alvion pays it.
           </p>
         </Section>
+
+        {settlement.launchpad && (
+          <Section title="The launchpad">
+            <p>
+              Anyone can launch a coin for {formatUsd(LAUNCH_FEE_USDC)} and pair it with a boosted trade. Buying a coin raises its
+              price and selling lowers it. Each costs a fee of {formatFee(MIN_FEE_BPS)} to {formatFee(MAX_FEE_BPS)}, which the creator chooses at the
+              launch and nobody can change. {formatPercent(TRADE_SHARE)} of the fee is saved for the coin&apos;s bets,{" "}
+              {formatPercent(CREATOR_SHARE)} goes to its creator and {formatPercent(ALVION_SHARE)} to Alvion.
+            </p>
+            <p>
+              Once {formatUsd(MIN_STAKE_USDC)} is saved, the coin bets it. A win buys coins back over an hour and burns them. A
+              loss costs only what was saved, never the money behind the coin. On average the bets lose.
+            </p>
+            <p>A coin can always be sold, but only for what its pool pays then. That can be much less than you paid.</p>
+            <p>
+              Alvion looks at every coin&apos;s picture and description before others see them, and takes fakes and offensive coins off its lists.
+              It doesn&apos;t check who is behind a coin, or what they plan.
+            </p>
+          </Section>
+        )}
 
         <Section title="Where your money is">
           <p>

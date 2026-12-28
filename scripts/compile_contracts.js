@@ -8,6 +8,7 @@ const artifactsDir = path.resolve(__dirname, "../artifacts");
 const CONTRACTS = {
   AlvionPerpVault: "AlvionPerpVault.sol",
   AlvionPriceVerifier: "AlvionPriceVerifier.sol",
+  AlvionLaunchpad: "AlvionLaunchpad.sol", // Holds the code of the coins, too
 };
 
 const MAX_CODE_SIZE = 24_576; // Bytes. No chain takes a bigger contract (EIP-170)

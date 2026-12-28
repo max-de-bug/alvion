@@ -27,7 +27,8 @@ interface IVerifierProxy {
  *      doesn't matter who brings the report.
  *
  *      What protects the traders:
- *      1. Nobody can trade for them without their signature, or with more than they signed.
+ *      1. Nobody can trade for them without their signature, or with more than they signed. A contract can't sign, so the
+ *         vault asks it what it wants to trade.
  *      2. A trade can't lose more than its stake, and every possible win is set aside when the trade opens.
  *      3. If the engine stops, they can still close: requestClose, then forceClose FORCE_CLOSE_DELAY later.
  *
@@ -146,7 +147,7 @@ contract AlvionPerpVault is IAlvionVault {
             abi.encode(
                 keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)"),
                 keccak256(bytes("Alvion Perpetuals")),
-                keccak256(bytes("3")),
+                keccak256(bytes("4")),
                 block.chainid,
                 address(this)
             )
@@ -251,7 +252,23 @@ contract AlvionPerpVault is IAlvionVault {
         usedOrders[orderHash] = true;
         _verifySignature(orderHash, order.trader, signature);
 
-        positionId = _openPosition(order.trader, bytes32(bytes(order.market)), order.isLong, order.marginUsdc, order.leverage);
+        bytes32 market = bytes32(bytes(order.market));
+        positionId = _openPosition(
+            order.trader, Terms(market, order.isLong, order.marginUsdc, order.leverage, MAX_PROFIT_MULTIPLE)
+        );
+    }
+
+    /// @notice Places the next trade of a contract that trades with its own money. The contract itself says which.
+    /// @dev Only the engine, as with signed trades: it places none while Ink's clock is behind. Then the price of "in four
+    ///      seconds" may be known already, and whoever controls the contract could wait for a good one.
+    function openPositionOf(address trader)
+        external
+        onlySequencer
+        nonReentrant
+        verifySolvency
+        returns (uint256 positionId)
+    {
+        positionId = _openPosition(trader, IContractTrader(trader).nextTrade(nextPositionId));
     }
 
     /// @inheritdoc IAlvionVault
@@ -301,7 +318,7 @@ contract AlvionPerpVault is IAlvionVault {
     {
         Position storage pos = _pricedTrade(positionId);
         uint256 price = _readReportDuring(pos, signedReport);
-        if (_rawPnl(pos, price) < int256(pos.marginUsdc * MAX_PROFIT_MULTIPLE)) revert MaxProfitNotReached();
+        if (_rawPnl(pos, price) < int256(pos.marginUsdc * pos.profitMultiple)) revert MaxProfitNotReached();
 
         pnlUsdc = _closePosition(pos, price);
     }
@@ -348,45 +365,44 @@ contract AlvionPerpVault is IAlvionVault {
     // INSIDE
     // ==========================================
 
-    function _openPosition(address trader, bytes32 symbol, bool isLong, uint256 marginUsdc, uint256 leverage)
-        internal
-        returns (uint256 positionId)
-    {
-        Market storage m = markets[symbol];
+    function _openPosition(address trader, Terms memory t) internal returns (uint256 positionId) {
+        Market storage m = markets[t.market];
         if (m.maxLeverage == 0) revert UnknownMarket();
         if (!m.isActive) revert MarketInactive();
-        if (leverage < 1 || leverage > m.maxLeverage) revert InvalidLeverage();
-        if (marginUsdc < MIN_MARGIN_USDC || marginUsdc > m.maxMarginUsdc) revert InvalidMargin();
+        if (t.leverage < 1 || t.leverage > m.maxLeverage) revert InvalidLeverage();
+        if (t.marginUsdc < MIN_MARGIN_USDC || t.marginUsdc > m.maxMarginUsdc) revert InvalidMargin();
+        if (t.profitMultiple < 1 || t.profitMultiple > MAX_PROFIT_MULTIPLE) revert InvalidProfitMultiple();
         if (m.netPayoutUsdc >= int256(m.maxNetPayoutUsdc)) revert PayoutLimitReached();
 
         // Set aside the largest win now, so that every winner can always be paid in full
-        uint256 reserve = maxPayout(marginUsdc);
+        uint256 reserve = maxPayout(t.marginUsdc, t.profitMultiple);
         if (totalReservedUsdc + reserve > totalVaultLiquidityUsdc) revert VaultFull();
         totalReservedUsdc += reserve;
-        totalLockedMarginUsdc += marginUsdc;
+        totalLockedMarginUsdc += t.marginUsdc;
 
-        uint256 sizeUsd = marginUsdc * leverage;
-        uint256 entryTime = _nextPriceTime(symbol);
+        uint256 sizeUsd = t.marginUsdc * t.leverage;
+        uint256 entryTime = _nextPriceTime(t.market);
         positionId = nextPositionId++;
         positions[positionId] = Position({
             id: positionId,
             trader: trader,
-            isLong: isLong,
+            isLong: t.isLong,
             isOpen: true,
-            leverage: uint16(leverage), // At most MAX_LEVERAGE
+            leverage: uint16(t.leverage), // At most MAX_LEVERAGE
             entryTime: uint64(entryTime),
-            market: symbol,
-            marginUsdc: marginUsdc,
+            market: t.market,
+            marginUsdc: t.marginUsdc,
             sizeUsd: sizeUsd,
             entryPrice: 0, // Nobody can know it yet
             exitTime: 0,
-            fallbackPrice: 0
+            fallbackPrice: 0,
+            profitMultiple: uint8(t.profitMultiple) // At most MAX_PROFIT_MULTIPLE
         });
         _openPositionIndex[positionId] = _openPositionIds[trader].length;
         _openPositionIds[trader].push(positionId);
 
-        _pullUsdc(trader, marginUsdc);
-        emit PositionOpened(positionId, trader, symbol, isLong, marginUsdc, leverage, sizeUsd, entryTime);
+        _pullUsdc(trader, t.marginUsdc);
+        emit PositionOpened(positionId, trader, t.market, t.isLong, t.marginUsdc, t.leverage, sizeUsd, entryTime);
     }
 
     function _requestClose(Position storage pos) internal {
@@ -466,7 +482,7 @@ contract AlvionPerpVault is IAlvionVault {
 
         uint256 payout;
         if (rawPnl > 0) {
-            uint256 profit = _min(uint256(rawPnl), margin * MAX_PROFIT_MULTIPLE);
+            uint256 profit = _min(uint256(rawPnl), margin * pos.profitMultiple);
             uint256 win = profit - (profit * PROFIT_FEE_BPS) / BPS;
             totalVaultLiquidityUsdc -= win; // Always there: it was set aside when the trade opened
             pnlUsdc = int256(win);
@@ -487,7 +503,7 @@ contract AlvionPerpVault is IAlvionVault {
     function _releasePosition(Position storage pos) internal {
         pos.isOpen = false;
         totalLockedMarginUsdc -= pos.marginUsdc;
-        totalReservedUsdc -= maxPayout(pos.marginUsdc);
+        totalReservedUsdc -= maxPayout(pos.marginUsdc, pos.profitMultiple);
 
         // Remove it from the trader's open list by moving the last entry into its place
         uint256[] storage ids = _openPositionIds[pos.trader];
@@ -540,10 +556,14 @@ contract AlvionPerpVault is IAlvionVault {
     // VIEWS
     // ==========================================
 
-    /// @notice The most a trade with this stake can win, after the fee.
-    function maxPayout(uint256 marginUsdc) public pure returns (uint256) {
-        uint256 profit = marginUsdc * MAX_PROFIT_MULTIPLE;
+    /// @inheritdoc IAlvionVault
+    function maxPayout(uint256 marginUsdc, uint256 profitMultiple) public pure returns (uint256) {
+        uint256 profit = marginUsdc * profitMultiple;
         return profit - (profit * PROFIT_FEE_BPS) / BPS;
+    }
+
+    function isOpen(uint256 positionId) external view returns (bool) {
+        return positions[positionId].isOpen;
     }
 
     function hashOrder(Order calldata order) public view returns (bytes32) {

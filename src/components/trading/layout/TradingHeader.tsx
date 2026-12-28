@@ -10,6 +10,7 @@ import { formatUsd } from "@/lib/format";
 
 const NAV_TABS: [ActiveTab, string][] = [
   ["trade", "Trade"],
+  ["launchpad", "Launchpad"],
   ["vault", "Vault"],
   ["docs", "How it works"],
 ];
@@ -92,7 +93,7 @@ export const TradingHeader = React.memo<TradingHeaderProps>(function TradingHead
           </Link>
 
           <nav aria-label="Primary" className="hidden md:flex items-center gap-[2px] p-[3px] bg-[var(--surface-3)]">
-            {NAV_TABS.map(([tab, label]) => (
+            {NAV_TABS.filter(([tab]) => tab !== "launchpad" || settlement.launchpad).map(([tab, label]) => (
               <button
                 key={tab}
                 type="button"

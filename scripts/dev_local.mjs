@@ -2,7 +2,7 @@
 //
 //   npm run dev:local
 //
-// It starts a new chain that works like Ink, deploys the vault there with the testnet's markets from
+// It starts a new chain that works like Ink, deploys the vault and the launchpad there with the testnet's markets from
 // contracts/deploy-config.json, and starts the engine and the site. Prices follow the real ones. To get test money,
 // paste a wallet address into the terminal. Each start is a new, empty chain. Ctrl+C stops everything.
 //
@@ -20,7 +20,8 @@ import { account, engineBinary, privateKey, root, startLocalChain } from "./loca
 import { servePrices } from "./prices.mjs";
 import { followPrices } from "./quotes.mjs";
 
-const ENGINE_URL = "http://127.0.0.1:8080"; // The engine always listens there
+const ENGINE_PORT = process.env.ENGINE_PORT ?? "8080"; // The engine reads the same setting
+const ENGINE_URL = `http://127.0.0.1:${ENGINE_PORT}`;
 const VAULT_USDC = 100_000;
 const GIFT_USDC = 10_000;
 const GIFT_ETH = "1";
@@ -123,7 +124,7 @@ async function main() {
   for (const tool of ["anvil", "forge", ...(process.env.ENGINE_BIN ? [] : ["cargo"])]) need(tool);
   const next = path.join(root, "node_modules/.bin/next");
   if (!fs.existsSync(next)) throw new Error("The site's packages are missing. Run npm ci first");
-  if (await isInUse(8080)) throw new Error("Port 8080 is in use. Stop the engine that runs there first");
+  if (await isInUse(ENGINE_PORT)) throw new Error(`Port ${ENGINE_PORT} is in use. Stop the engine that runs there first`);
   const engineBin = engineBinary();
 
   for (const name of ["SIGINT", "SIGTERM", "SIGHUP"]) {
@@ -162,6 +163,7 @@ async function main() {
     },
     artifact: readJson("artifacts/AlvionPerpVault.json"),
     verifierArtifact: readJson("artifacts/AlvionPriceVerifier.json"),
+    launchpadArtifact: readJson("artifacts/AlvionLaunchpad.json"),
     account: owner,
     sequencer: engineAccount.address,
     pricesSigner: pricesAccount.address,
@@ -176,7 +178,7 @@ async function main() {
     env: { ...process.env, ALVION_DEPLOYMENT: file, SEQUENCER_PRIVATE_KEY: privateKey(engineAccount), INK_RPC_URL: local.rpcUrl },
   });
   await waitFor("The engine", async () => (await (await fetch(`${ENGINE_URL}/api/settlement`)).json()).enabled, 60);
-  const site = start("site", next, ["dev"], { env: { ...process.env, ENGINE_URL } });
+  const site = start("site", next, ["dev"], { env: { ...process.env, ENGINE_URL, COINS_DIR: path.join(temp, "coins"), REVIEWERS: "anyone" } });
   // It took 97 seconds on a computer whose hard disk was busy
   const url = await waitFor("The site", () => site.recent.join("\n").match(/Local:\s+(http\S+)/)?.[1], 240);
 
@@ -187,7 +189,7 @@ Alvion runs on a local test chain. Nothing in it is real money.
   Chain:  ${local.rpcUrl} (chain ${local.chain.id})
 
 To get test money, open the site, click your trader name at the top right, copy the wallet address and paste it
-here. Ctrl+C stops everything.
+here. On the Launchpad you are also the one who checks new coins, under "To review". Ctrl+C stops everything.
 `);
   for await (const line of readline.createInterface({ input: process.stdin, terminal: false })) {
     if (!line.trim()) continue;

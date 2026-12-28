@@ -194,6 +194,11 @@ impl Chain {
         Err(format!("Ink is not reachable: {last_problem}"))
     }
 
+    /// Asks whether the contract would accept this now, without sending anything.
+    pub async fn try_out(&self, to: Address, data: &[u8]) -> Result<(), String> {
+        self.estimate_gas(to, data).await.map(|_| ()).map_err(RpcError::explain)
+    }
+
     async fn estimate_gas(&self, to: Address, data: &[u8]) -> Result<u64, RpcError> {
         let params = json!([{ "from": self.address, "to": to, "data": hex_data(data) }]);
         self.rpc("eth_estimateGas", params).await.map(|v| hex_u64(&v))

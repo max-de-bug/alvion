@@ -6,7 +6,7 @@ use super::contract::{
     self, is_signed_by, max_payout, ClosePosition, Order, Permit, TransferWithAuthorization, Usdc, Vault, MAX_DELAY,
     MIN_MARGIN_USDC,
 };
-use super::{decimals_to_show, decode, opened, News, Position, Settlement, State, PRICE_TIMEOUT};
+use super::{decimals_to_show, decode, opened, News, Position, Settlement, State, Urgency, PRICE_TIMEOUT};
 use crate::error::EngineError;
 use alloy_primitives::{Address, B256, U256};
 use alloy_sol_types::{SolCall, SolStruct};
@@ -19,7 +19,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 /// How far the time at which something was signed may be from the chain's. Device clocks are often off.
 const CLOCK_TOLERANCE: u64 = 20;
 const MIN_WITHDRAWAL_USDC: u64 = 1_000_000;
-const WITHDRAWAL_INTERVAL: Duration = Duration::from_secs(10);
+const FAVOR_INTERVAL: Duration = Duration::from_secs(10);
 
 /// Whole numbers come as text, so that no digit gets lost. USDC amounts have 6 decimals.
 #[derive(Debug, Deserialize)]
@@ -138,7 +138,7 @@ impl Settlement {
         let this = self.clone();
         let task = tokio::spawn(async move {
             let call = Vault::openPositionCall { order, signature: signature.into() };
-            let result = this.submit(this.deployment.vault, call.abi_encode()).await;
+            let result = this.submit(Urgency::Request, this.deployment.vault, call.abi_encode()).await;
             let mut state = this.state.lock().unwrap();
             if let Some(waiting) = state.waiting_stakes.get_mut(&trader) {
                 *waiting = waiting.saturating_sub(margin);
@@ -202,18 +202,28 @@ impl Settlement {
             return Err(EngineError::refused("INVALID_SIGNATURE", message));
         }
         {
-            let state = self.state.lock().unwrap();
+            let mut state = self.state.lock().unwrap();
             check_clock(small("signed_at", message.signedAt)?, state.chain_now())?;
-        }
-        if position.exit_time > 0 {
-            return Err(EngineError::refused("ALREADY_CLOSING", "This trade is closing already"));
+            if position.exit_time > 0 || state.closing.contains_key(&id) {
+                return Err(EngineError::refused("ALREADY_CLOSING", "This trade is closing already"));
+            }
+            state.closing.insert(id, None);
         }
 
         let mut news = self.listen(id);
         let this = self.clone();
         let call = Vault::requestCloseForCall { close: message, signature: signature.into() }.abi_encode();
         // Goes on even if the trader closes the page
-        let task = tokio::spawn(async move { this.submit(this.deployment.vault, call).await });
+        let task = tokio::spawn(async move {
+            let result = this.submit(Urgency::Close, this.deployment.vault, call).await;
+            let mut state = this.state.lock().unwrap();
+            match &result {
+                Ok(_) => state.closing.insert(id, Some(Instant::now())),
+                Err(_) => state.closing.remove(&id), // They may try again
+            };
+            drop(state);
+            result
+        });
         let sent = task.await.map_err(|e| EngineError::Internal(e.to_string()))?;
         // If it could not be sent, the price may have ended the trade a moment before. Then the news is here already
         let patience = if sent.is_ok() { PRICE_TIMEOUT } else { Duration::ZERO };
@@ -243,8 +253,9 @@ impl Settlement {
         if !is_signed_by(&message, &domain, &signature, from) {
             return Err(EngineError::refused("INVALID_SIGNATURE", format!("Not a withdrawal by {from}")));
         }
-        // USDC sent to the vault's or the token's own address could never be recovered
-        if message.to.is_zero() || message.to == self.deployment.vault || message.to == self.deployment.usdc {
+        // USDC sent to one of these contracts could never be recovered
+        let ours = [Address::ZERO, self.deployment.vault, self.deployment.usdc];
+        if ours.contains(&message.to) || self.all_launchpads().contains(&message.to) {
             return Err(malformed("USDC sent to this address would be lost"));
         }
         if message.value < U256::from(MIN_WITHDRAWAL_USDC) {
@@ -258,9 +269,7 @@ impl Settlement {
             if message.value > U256::from(available) {
                 return Err(not_enough_usdc(message.value.saturating_to(), available));
             }
-            if !state.may_withdraw(from) {
-                return Err(EngineError::refused("TOO_SOON", "You withdrew a moment ago. Try again in 10 seconds"));
-            }
+            state.do_favor(from)?;
         }
         let (v, r, s) = split_signature(&signature);
         let call = Usdc::transferWithAuthorizationCall {
@@ -297,6 +306,7 @@ impl Settlement {
         if balance < MIN_MARGIN_USDC {
             return Err(not_enough_usdc(MIN_MARGIN_USDC, balance));
         }
+        self.state.lock().unwrap().do_favor(owner)?;
         let (v, r, s) = split_signature(&signature);
         let call = Usdc::permitCall {
             owner,
@@ -311,7 +321,7 @@ impl Settlement {
     }
 
     async fn sent(&self, to: Address, data: Vec<u8>) -> Result<Sent, EngineError> {
-        let receipt = self.submit(to, data).await.map_err(EngineError::not_sent)?;
+        let receipt = self.submit(Urgency::Request, to, data).await.map_err(EngineError::not_sent)?;
         Ok(Sent { tx: receipt.hash.to_string() })
     }
 
@@ -365,6 +375,8 @@ impl Settlement {
                 "explorerUrl": d.explorer_url,
                 "vault": d.vault.to_string(),
                 "usdc": d.usdc.to_string(),
+                "launchpad": d.launchpad.map(|address| address.to_string()),
+                "oldLaunchpads": d.old_launchpads.iter().map(|address| address.to_string()).collect::<Vec<_>>(),
                 "markets": markets,
             },
             "prices": prices,
@@ -392,10 +404,14 @@ impl State {
         self.used_orders.insert(hash, valid_until).is_none()
     }
 
-    /// False if this trader withdrew a moment ago. The engine pays the gas, so nobody may waste it.
-    fn may_withdraw(&mut self, trader: Address) -> bool {
-        self.withdrawals.retain(|_, at| at.elapsed() < WITHDRAWAL_INTERVAL);
-        !self.withdrawals.contains_key(&trader) && self.withdrawals.insert(trader, Instant::now()).is_none()
+    /// Withdrawals and approvals cost nobody anything but the engine, which pays the gas. So each wallet gets one at a time.
+    fn do_favor(&mut self, wallet: Address) -> Result<(), EngineError> {
+        self.favors.retain(|_, at| at.elapsed() < FAVOR_INTERVAL);
+        if self.favors.contains_key(&wallet) {
+            return Err(EngineError::refused("TOO_SOON", "You did something like this a moment ago. Try again in 10 seconds"));
+        }
+        self.favors.insert(wallet, Instant::now());
+        Ok(())
     }
 }
 
@@ -423,13 +439,13 @@ fn check_clock(signed_at: u64, now: u64) -> Result<(), EngineError> {
     Ok(())
 }
 
-fn not_enough_usdc(needed: u64, available: u64) -> EngineError {
+pub(super) fn not_enough_usdc(needed: u64, available: u64) -> EngineError {
     let message = format!("You need {} USDC, and have {} USDC", needed as f64 / 1e6, available as f64 / 1e6);
     EngineError::refused("NOT_ENOUGH_USDC", message)
 }
 
 /// The form in which USDC takes a 65-byte signature.
-fn split_signature(signature: &[u8]) -> (u8, B256, B256) {
+pub(super) fn split_signature(signature: &[u8]) -> (u8, B256, B256) {
     let v = if signature[64] < 27 { signature[64] + 27 } else { signature[64] };
     (v, B256::from_slice(&signature[..32]), B256::from_slice(&signature[32..64]))
 }
@@ -438,19 +454,19 @@ fn malformed(what: &str) -> EngineError {
     EngineError::refused("MALFORMED", what)
 }
 
-fn parse_address(text: &str) -> Result<Address, EngineError> {
+pub(super) fn parse_address(text: &str) -> Result<Address, EngineError> {
     text.parse().map_err(|_| malformed(&format!("'{text}' is not an address")))
 }
 
-fn parse_number(name: &str, text: &str) -> Result<U256, EngineError> {
+pub(super) fn parse_number(name: &str, text: &str) -> Result<U256, EngineError> {
     U256::from_str_radix(text, 10).map_err(|_| malformed(&format!("{name} must be a whole number")))
 }
 
-fn small(name: &str, value: U256) -> Result<u64, EngineError> {
+pub(super) fn small(name: &str, value: U256) -> Result<u64, EngineError> {
     u64::try_from(value).map_err(|_| malformed(&format!("{name} is too big")))
 }
 
-fn parse_signature(text: &str) -> Result<Vec<u8>, EngineError> {
+pub(super) fn parse_signature(text: &str) -> Result<Vec<u8>, EngineError> {
     hex::decode(text.trim_start_matches("0x"))
         .ok()
         .filter(|bytes| bytes.len() == 65)

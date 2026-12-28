@@ -48,6 +48,7 @@ sol! {
 
     interface Vault {
         function openPosition(Order order, bytes signature) external returns (uint256 positionId);
+        function openPositionOf(address trader) external returns (uint256 positionId);
         function requestCloseFor(ClosePosition close, bytes signature) external;
         function setEntryPrice(uint256 positionId, bytes signedReport) external;
         function settleClose(uint256 positionId, bytes signedReport) external returns (int256 pnlUsdc);
@@ -69,7 +70,7 @@ sol! {
         function totalReservedUsdc() external view returns (uint256);
         function checkSolvencyInvariant() external view returns (bool isSolvent, uint256 totalAssets, uint256 totalLiabilities);
         function nextPositionId() external view returns (uint256);
-        function positions(uint256 id) external view returns (uint256 positionId, address trader, bool isLong, bool isOpen, uint16 leverage, uint64 entryTime, bytes32 market, uint256 marginUsdc, uint256 sizeUsd, uint256 entryPrice, uint64 exitTime, uint128 fallbackPrice);
+        function positions(uint256 id) external view returns (uint256 positionId, address trader, bool isLong, bool isOpen, uint16 leverage, uint64 entryTime, bytes32 market, uint256 marginUsdc, uint256 sizeUsd, uint256 entryPrice, uint64 exitTime, uint128 fallbackPrice, uint8 profitMultiple);
 
         error OnlySequencer();
         error Unauthorized();
@@ -82,6 +83,7 @@ sol! {
         error MarketInactive();
         error InvalidLeverage();
         error InvalidMargin();
+        error InvalidProfitMultiple();
         error PayoutLimitReached();
         error VaultFull();
         error PositionNotOpen();
@@ -125,7 +127,7 @@ pub const PROFIT_FEE_BPS: u64 = 1_000;
 pub const LIQUIDATION_LOSS_BPS: u64 = 9_000;
 const BPS: u64 = 10_000;
 
-/// The most a trade with this stake can win after the fee. The vault sets it aside when the trade opens.
+/// The most a person's trade with this stake can win after the fee. The vault sets it aside when the trade opens.
 pub fn max_payout(margin_usdc: u64) -> u64 {
     let profit = margin_usdc * MAX_PROFIT_MULTIPLE;
     profit - profit * PROFIT_FEE_BPS / BPS
@@ -144,19 +146,19 @@ pub fn can_liquidate(margin_usdc: u64, pnl: i128) -> bool {
 }
 
 /// True once a trade has won the most it can, so that anyone may pay it out.
-pub fn has_max_profit(margin_usdc: u64, pnl: i128) -> bool {
-    pnl >= (margin_usdc * MAX_PROFIT_MULTIPLE) as i128
+pub fn has_max_profit(margin_usdc: u64, profit_multiple: u8, pnl: i128) -> bool {
+    pnl >= margin_usdc as i128 * profit_multiple as i128
 }
 
 pub fn domain(chain_id: u64, vault: Address) -> Eip712Domain {
-    eip712_domain("Alvion Perpetuals", "3", chain_id, vault)
+    eip712_domain("Alvion Perpetuals", "4", chain_id, vault)
 }
 
 pub fn usdc_domain(chain_id: u64, usdc: Address) -> Eip712Domain {
     eip712_domain("USDC", "2", chain_id, usdc)
 }
 
-fn eip712_domain(name: &'static str, version: &'static str, chain_id: u64, contract: Address) -> Eip712Domain {
+pub fn eip712_domain(name: &'static str, version: &'static str, chain_id: u64, contract: Address) -> Eip712Domain {
     Eip712Domain::new(Some(name.into()), Some(version.into()), Some(U256::from(chain_id)), Some(contract), None)
 }
 
@@ -197,6 +199,7 @@ pub fn explain_revert(data: &[u8]) -> String {
             E::MarketInactive(_) => "This market is not taking new trades",
             E::InvalidLeverage(_) => "Too much leverage for this market",
             E::InvalidMargin(_) => "The amount is too small or too big for this market",
+            E::InvalidProfitMultiple(_) => "A trade can't win that much",
             E::PayoutLimitReached(_) => "This market is paused for now",
             E::VaultFull(_) => "The vault can't take more trades right now. Try a smaller amount",
             E::PositionNotOpen(_) => "This trade is already closed",
@@ -209,9 +212,15 @@ pub fn explain_revert(data: &[u8]) -> String {
         }
         .to_string();
     }
+    if let Some(words) = super::coins::explain(data) {
+        return words.to_string();
+    }
     match Revert::abi_decode(data).ok().map(|revert| revert.reason) {
         Some(reason) if reason.contains("exceeds allowance") => "The vault may not spend enough of the trader's USDC".to_string(),
         Some(reason) if reason.contains("exceeds balance") => "Not enough USDC in the trader's wallet".to_string(),
+        Some(reason) if reason.contains("authorization is expired") => {
+            "This took longer than a minute, so it was not done. Try again".to_string()
+        }
         Some(reason) => reason,
         None => format!("The contract refused (0x{})", hex::encode(&data[..data.len().min(4)])),
     }
@@ -228,8 +237,8 @@ pub mod vectors {
     pub const PRIVATE_KEY: &str = "59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d";
     pub const TRADER: Address = address!("0x70997970C51812dc3A010C7d01b50e0d17dc79C8");
     pub const VAULT: Address = address!("0x5FbDB2315678afecb367f032d93F642f64180aa3");
-    const ORDER_SIGNATURE: [u8; 65] = hex!("ae15f7b92a80b54e7a6d1c97a750ab9398d5a31954bd547afdd6ffb452f4edbc3151fc4317bd87c93fbf5c211ea096606f80a12a19fbcf39671e29ad2de1b2a81c");
-    const CLOSE_SIGNATURE: [u8; 65] = hex!("216ba3a1f16fe572e0329a7c2c9d777a46770ad22403fd64f01283b863b949393361630bea1687137e476ee00e2270783dd4c9339d7a11ece4499747cc0e4fe71b");
+    const ORDER_SIGNATURE: [u8; 65] = hex!("6fa00e15d0f7dc3f8a647e0452365ab2fb5eb578bf17aeeb09c2e5c814ccf1c0439bdb4cd267768dec5a0ba4ccd8418be0a184dd41da2ca9b99ea475d896e79d1c");
+    const CLOSE_SIGNATURE: [u8; 65] = hex!("835bf890a19916b8cabd391cba64406d0aa9edbaa18463819653251da1de7b4f310620f988de0b437dbb30cf809186cb8223e285d0eae9869a28a0f2b43eaeea1c");
 
     pub fn order() -> Order {
         Order {
@@ -247,7 +256,7 @@ pub mod vectors {
     fn order_hash_and_signature_match_the_website() {
         let domain = domain(763_373, VAULT);
         let hash = order().eip712_signing_hash(&domain);
-        assert_eq!(hash.0, hex!("5f7b4ff91973a9d669c4e1c40838497b5ed1b73cdbe44a97200e4545beafa587"));
+        assert_eq!(hash.0, hex!("c0f828772f9e960ee681d17be7a061e3813567793f5e348400e182b89ec2d808"));
         assert!(is_signed_by(&order(), &domain, &ORDER_SIGNATURE, TRADER));
     }
 
@@ -257,7 +266,7 @@ pub mod vectors {
         let close = ClosePosition { trader: TRADER, positionId: U256::from(7), signedAt: U256::from(1_800_000_000u64) };
         assert_eq!(
             close.eip712_signing_hash(&domain).0,
-            hex!("e27585b4f229a3f008e08abf6d7807d08a6cbdbc2daf900ba650b0ca3fe36e9d")
+            hex!("a9e7d6a00a12aca4c280392fd5d67c74df47a045ff38d97c525f089fd48d0c50")
         );
         assert!(is_signed_by(&close, &domain, &CLOSE_SIGNATURE, TRADER));
     }
@@ -296,8 +305,9 @@ pub mod vectors {
         assert_eq!(max_payout(margin), 900_000_000);
         assert!(!can_liquidate(margin, raw_pnl(true, entry, size, 44_959_600_000)), "10.22 left");
         assert!(can_liquidate(margin, raw_pnl(true, entry, size, 44_959_500_000)), "10 left");
-        assert!(!has_max_profit(margin, raw_pnl(true, entry, size, 45_449_900_000)), "just below +1%");
-        assert!(has_max_profit(margin, raw_pnl(true, entry, size, 45_450_000_000)), "+1%");
-        assert!(has_max_profit(margin, raw_pnl(false, entry, size, 44_550_000_000)), "-1% for a short");
+        assert!(!has_max_profit(margin, 10, raw_pnl(true, entry, size, 45_449_900_000)), "just below +1%");
+        assert!(has_max_profit(margin, 10, raw_pnl(true, entry, size, 45_450_000_000)), "+1%");
+        assert!(has_max_profit(margin, 10, raw_pnl(false, entry, size, 44_550_000_000)), "-1% for a short");
+        assert!(has_max_profit(margin, 3, raw_pnl(true, entry, size, 45_135_000_000)), "+0.3% for a coin that stops at 3x");
     }
 }

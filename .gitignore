@@ -16,6 +16,9 @@
 # signed prices of the last day
 /prices-history/
 
+# pictures and descriptions of coins, and what was decided about them
+/coins-data/
+
 # foundry
 /contracts/out/
 /contracts/cache/

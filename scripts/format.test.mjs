@@ -1,7 +1,7 @@
-// Tests how the page reads typed amounts: npm run test:amounts
+// Tests how the page reads typed amounts and writes coins' prices: npm run test:amounts
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { readUsd } from "../src/lib/format.ts";
+import { formatSmallPrice, readUsd } from "../src/lib/format.ts";
 
 test("reads dollars and cents, with a dot or a comma", () => {
   const amounts = { "5": 5, "37.5": 37.5, "37.50": 37.5, "37,50": 37.5, "37.": 37, "0.05": 0.05, " $2.50 ": 2.5, "1000": 1000 };
@@ -16,4 +16,9 @@ test("refuses what isn't an amount", () => {
   for (const text of ["", " ", "$", ".", ",", "-5", "+5", "1e2", "0x10", "5 USDC", "five", "Infinity"]) {
     assert.equal(readUsd(text), null, JSON.stringify(text));
   }
+});
+
+test("shows three digits of a price that is a tiny part of a cent", () => {
+  const prices = { 0.000005: "$0.00000500", 0.00000512345: "$0.00000512", 0.25: "$0.250", 12.5: "$12.50", 0: "—" };
+  for (const [price, text] of Object.entries(prices)) assert.equal(formatSmallPrice(Number(price)), text);
 });

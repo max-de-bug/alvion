@@ -54,6 +54,8 @@ contract SettlementTest is TestBase {
         rejectSignature(order, signOrder(BOB_KEY, order)); // Signed by somebody else
         order.marginUsdc = 20 * USD; // Changed after signing
         rejectSignature(order, signature);
+        order.trader = address(0); // What ecrecover answers for a signature that isn't one
+        rejectSignature(order, new bytes(65));
     }
 
     function rejectSignature(AlvionPerpVault.Order memory order, bytes memory signature) internal {
@@ -108,12 +110,12 @@ contract SettlementTest is TestBase {
             signedAt: 1_800_000_000,
             nonce: 1
         });
-        bytes32 expected = 0x5f7b4ff91973a9d669c4e1c40838497b5ed1b73cdbe44a97200e4545beafa587;
+        bytes32 expected = 0xc0f828772f9e960ee681d17be7a061e3813567793f5e348400e182b89ec2d808;
         assertTrue(v.hashOrder(order) == expected, "order hash differs");
 
         AlvionPerpVault.Close memory request =
             AlvionPerpVault.Close({trader: order.trader, positionId: 7, signedAt: 1_800_000_000});
-        expected = 0xe27585b4f229a3f008e08abf6d7807d08a6cbdbc2daf900ba650b0ca3fe36e9d;
+        expected = 0xa9e7d6a00a12aca4c280392fd5d67c74df47a045ff38d97c525f089fd48d0c50;
         assertTrue(v.hashClose(request) == expected, "close hash differs");
     }
 }

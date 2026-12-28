@@ -88,6 +88,45 @@ body {
   overflow-x: hidden;
 }
 
+/* The slider in FeePicker.tsx, which fills it up to the middle of its handle */
+.slider {
+  display: block;
+  width: 100%;
+  height: 44px; /* Easy to hit with a finger */
+  appearance: none;
+  background: linear-gradient(to right, var(--fixed-green) var(--filled), var(--border-strong) var(--filled)) center / 100% 8px no-repeat;
+  outline: none;
+  cursor: pointer;
+}
+
+/* The same twice, because a browser skips a rule that names another browser's part. The border leaves a gap in the track */
+.slider::-webkit-slider-thumb {
+  appearance: none;
+  box-sizing: border-box;
+  width: 20px;
+  height: 36px;
+  border: 4px solid var(--surface);
+  border-radius: 0;
+  background: var(--t1);
+}
+
+.slider::-moz-range-thumb {
+  box-sizing: border-box;
+  width: 20px;
+  height: 36px;
+  border: 4px solid var(--surface);
+  border-radius: 0;
+  background: var(--t1);
+}
+
+.slider:is(:hover, :active, :focus-visible)::-webkit-slider-thumb {
+  box-shadow: 0 0 0 2px var(--fixed-green);
+}
+
+.slider:is(:hover, :active, :focus-visible)::-moz-range-thumb {
+  box-shadow: 0 0 0 2px var(--fixed-green);
+}
+
 /* WebKit / Blink Autofill Override */
 input:-webkit-autofill,
 input:-webkit-autofill:hover, 

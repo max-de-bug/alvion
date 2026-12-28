@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { TRANSACTION_TIMEOUT_MS, forwardToEngine } from "@/lib/engine";
 import { isRegionBlocked } from "@/lib/region";
+import { readJson } from "@/lib/requests";
 
 /** Passes a signed trade on. The engine checks the signature, the limits and the trader's USDC, then fills it. */
 export async function POST(req: NextRequest) {
@@ -10,7 +11,7 @@ export async function POST(req: NextRequest) {
       { status: 451 }
     );
   }
-  const body = await req.json().catch(() => null);
+  const body = await readJson(req);
   if (!body?.signature) return NextResponse.json({ success: false, error: "Trades must be signed" }, { status: 400 });
   return forwardToEngine("/api/trade", { method: "POST", body, timeoutMs: TRANSACTION_TIMEOUT_MS });
 }

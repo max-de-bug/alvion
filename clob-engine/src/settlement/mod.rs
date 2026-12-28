@@ -5,10 +5,11 @@
 //! come. The engine then brings the vault that price, signed by Alvion's price service.
 //!
 //! It also brings the prices that end a trade: one that lost 90% of its stake, or won the most it can. All
-//! transactions are sent one after another.
+//! transactions are sent one after another, the most urgent first.
 
 pub mod api;
 pub mod chain;
+pub mod coins;
 pub mod contract;
 pub mod prices;
 mod steps;
@@ -19,7 +20,8 @@ use chain::{Chain, Receipt};
 use contract::{market_key, market_symbol, Multicall3, Vault, MULTICALL3, PRICE_DELAY};
 use prices::{decimals_to_show, PriceService, Report, Reports};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -45,6 +47,8 @@ const PRICE_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_FETCHES: usize = 5;
 /// After the price service had no price for a second, wait this long before asking for it again.
 const FETCH_AGAIN_AFTER: Duration = Duration::from_secs(5);
+/// More than this can't be sent before `REPLY_TIMEOUT`, so further requests are turned down at once.
+const MAX_WAITING: u64 = 40;
 
 // ==========================================
 // CONFIGURATION
@@ -61,6 +65,11 @@ pub struct Deployment {
     pub explorer_url: String,
     pub vault: Address,
     pub usdc: Address,
+    /// Where coins are launched. A vault can do without.
+    pub launchpad: Option<Address>,
+    /// Those of earlier vaults. People may still have coins from there, and can sell them.
+    #[serde(default)]
+    pub old_launchpads: Vec<Address>,
     pub markets: Vec<String>,
     /// Where scripts/prices.mjs serves the signed prices.
     pub prices_url: String,
@@ -129,6 +138,8 @@ pub struct Position {
     pub entry_time: u64,
     /// The second whose price it closes at. 0 until its trader asks to close it.
     pub exit_time: u64,
+    /// It is paid out once it has won this many times its stake.
+    pub profit_multiple: u8,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -178,14 +189,16 @@ pub struct State {
     /// Trades with a transaction on its way, so that no second one is sent. Once it went through, with the time: the
     /// trade stays busy until the vault was read again after it.
     busy: HashMap<u64, Option<Instant>>,
+    /// Trades that a trader has asked to close, in the same way. One request is enough.
+    closing: HashMap<u64, Option<Instant>>,
     /// Prices that the engine is asking the price service for: the market and the second.
     fetching: HashSet<(String, u64)>,
     /// Markets whose price is on its way to the vault.
     showing: HashSet<String>,
     /// Who waits for news about a trade.
     listeners: HashMap<u64, Vec<mpsc::UnboundedSender<News>>>,
-    /// When each trader last withdrew.
-    withdrawals: HashMap<Address, Instant>,
+    /// When each wallet last asked for something that costs only the engine: a withdrawal or an approval.
+    favors: HashMap<Address, Instant>,
     /// Hashes of the orders taken so far, with the time after which they can't fill any more.
     used_orders: HashMap<B256, u64>,
 }
@@ -230,9 +243,24 @@ impl State {
 
 /// A transaction to send, and who is waiting for it.
 struct Job {
+    urgency: Urgency,
     to: Address,
     data: Vec<u8>,
     done: Done,
+}
+
+/// What goes first. A trade that has to end may recover while it waits, so nobody must be able to hold that up with many
+/// small requests or small trades.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Urgency {
+    /// Launches, purchases, withdrawals, new trades.
+    Request,
+    /// Somebody wants out of a trade.
+    Close,
+    /// What an open trade needs, by its stake.
+    Step(u64),
+    /// A price that the vault gets to see.
+    Price,
 }
 
 enum Done {
@@ -283,6 +311,7 @@ impl Settlement {
             changed: Notify::new(),
         });
         settlement.check_contract().await?;
+        settlement.check_launchpad().await?;
 
         let mut open = OpenPositions::default();
         settlement.refresh(&mut open).await?;
@@ -290,6 +319,7 @@ impl Settlement {
         tokio::spawn(settlement.clone().send_jobs(queue));
         tokio::spawn(settlement.clone().keep_reading_prices());
         tokio::spawn(settlement.clone().keep_refreshing(open));
+        tokio::spawn(settlement.clone().keep_coins_going());
         Ok(settlement)
     }
 
@@ -332,18 +362,22 @@ impl Settlement {
     }
 
     /// Queues a transaction and waits for it.
-    pub async fn submit(&self, to: Address, data: Vec<u8>) -> Result<Receipt, String> {
+    pub async fn submit(&self, urgency: Urgency, to: Address, data: Vec<u8>) -> Result<Receipt, String> {
+        if urgency == Urgency::Request && self.state.lock().unwrap().queued >= MAX_WAITING {
+            return Err("Alvion is very busy. Try again in a minute".to_string());
+        }
         let (reply, result) = oneshot::channel();
-        self.enqueue(Job { to, data, done: Done::Reply(reply) });
+        self.enqueue(Job { urgency, to, data, done: Done::Reply(reply) });
         match tokio::time::timeout(REPLY_TIMEOUT, result).await {
             Ok(Ok(result)) => result,
             _ => Err("This is taking longer than usual. It may still go through, so check again in a minute".to_string()),
         }
     }
 
-    /// Sends queued transactions, strictly one after another.
+    /// Sends queued transactions, strictly one after another, the most urgent first.
     async fn send_jobs(self: Arc<Self>, mut queue: mpsc::UnboundedReceiver<Job>) {
-        while let Some(job) = queue.recv().await {
+        let mut waiting = Waiting::default();
+        while let Some(job) = waiting.next(&mut queue).await {
             let result = self.chain.send(job.to, &job.data).await;
             {
                 let mut state = self.state.lock().unwrap();
@@ -423,6 +457,7 @@ impl Settlement {
         }
         snapshot.is_late = is_late;
         state.busy.retain(|_, sent_at| sent_at.is_none_or(|at| at > started));
+        state.closing.retain(|_, sent_at| sent_at.is_none_or(|at| at > started));
         state.snapshot = snapshot;
         state.refreshed_at = Some(Instant::now());
         Ok(())
@@ -571,7 +606,7 @@ impl Settlement {
             match next_step(p, reports.of(&p.market), now) {
                 Step::Send(data) => {
                     busy.insert(p.id, None);
-                    jobs.push(Job { to: vault, data, done: Done::Step { position_id: p.id } });
+                    jobs.push(Job { urgency: Urgency::Step(p.margin_usdc), to: vault, data, done: Done::Step { position_id: p.id } });
                 }
                 Step::Fetch(second) => {
                     let Some(market) = snapshot.markets.get(&p.market) else { continue };
@@ -589,7 +624,7 @@ impl Settlement {
             let is_due = snapshot.is_late || (has_trades && *to >= market.last_price_at + SHOW_PRICE_EVERY);
             if is_due && *to > market.last_price_at && showing.insert(symbol.clone()) {
                 let data = Vault::updatePriceCall { market: market_key(symbol), signedReport: signed.clone() }.abi_encode();
-                jobs.push(Job { to: vault, data, done: Done::ShowPrice { market: symbol.clone() } });
+                jobs.push(Job { urgency: Urgency::Price, to: vault, data, done: Done::ShowPrice { market: symbol.clone() } });
             }
         }
         drop(state);
@@ -616,6 +651,32 @@ impl State {
                 let _ = listener.send(news.clone());
             }
         }
+    }
+}
+
+/// The jobs that came in, in the order in which they go out.
+#[derive(Default)]
+struct Waiting {
+    jobs: BTreeMap<(Reverse<Urgency>, u64), Job>,
+    came: u64,
+}
+
+impl Waiting {
+    /// The most urgent job, and the oldest of those. Waits for one if there is none. None once no more can come.
+    async fn next(&mut self, queue: &mut mpsc::UnboundedReceiver<Job>) -> Option<Job> {
+        if self.jobs.is_empty() {
+            let job = queue.recv().await?;
+            self.add(job);
+        }
+        while let Ok(job) = queue.try_recv() {
+            self.add(job);
+        }
+        self.jobs.pop_first().map(|(_, job)| job)
+    }
+
+    fn add(&mut self, job: Job) {
+        self.came += 1;
+        self.jobs.insert((Reverse(job.urgency), self.came), job);
     }
 }
 
@@ -654,6 +715,7 @@ fn decode_positions(results: &[Option<Vec<u8>>]) -> Result<Vec<Position>, String
             entry_price: to_u64(p.entryPrice),
             entry_time: p.entryTime,
             exit_time: p.exitTime,
+            profit_multiple: p.profitMultiple,
         })
         .collect())
 }
@@ -694,7 +756,40 @@ fn to_u64(value: U256) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::only_deployment;
+    use super::*;
+
+    #[tokio::test]
+    async fn what_open_trades_need_goes_first() {
+        let (sender, mut queue) = mpsc::unbounded_channel();
+        let mut waiting = Waiting::default();
+        let add = |urgency, name: &str| {
+            let done = Done::ShowPrice { market: name.to_string() };
+            assert!(sender.send(Job { urgency, to: Address::ZERO, data: Vec::new(), done }).is_ok());
+        };
+        for (urgency, name) in [
+            (Urgency::Request, "a purchase"),
+            (Urgency::Request, "another purchase"),
+            (Urgency::Step(1_000_000), "a small trade"),
+            (Urgency::Close, "a close"),
+            (Urgency::Step(100_000_000), "a large trade"),
+        ] {
+            add(urgency, name);
+        }
+        let mut order = Vec::new();
+        for i in 0..7 {
+            if i == 1 {
+                add(Urgency::Price, "a price");
+                add(Urgency::Step(100_000_000), "another large trade");
+            }
+            let Done::ShowPrice { market } = waiting.next(&mut queue).await.unwrap().done else { panic!() };
+            order.push(market);
+        }
+        let expected =
+            ["a large trade", "a price", "another large trade", "a small trade", "a close", "a purchase", "another purchase"];
+        assert_eq!(order, expected);
+        drop(sender);
+        assert!(waiting.next(&mut queue).await.is_none());
+    }
 
     #[test]
     fn test_deployment_is_never_guessed() {

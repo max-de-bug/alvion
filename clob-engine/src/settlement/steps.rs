@@ -46,7 +46,7 @@ pub fn next_step<'a>(p: &Position, reports: impl Iterator<Item = &'a Report> + C
         if can_liquidate(p.margin_usdc, pnl) {
             return Step::Send(Vault::liquidatePositionCall { positionId: position_id, signedReport: signed }.abi_encode());
         }
-        if has_max_profit(p.margin_usdc, pnl) {
+        if has_max_profit(p.margin_usdc, p.profit_multiple, pnl) {
             return Step::Send(Vault::takeMaxProfitCall { positionId: position_id, signedReport: signed }.abi_encode());
         }
     }
@@ -84,6 +84,7 @@ mod tests {
             entry_price,
             entry_time: T,
             exit_time,
+            profit_multiple: 10,
         }
     }
 

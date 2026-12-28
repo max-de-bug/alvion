@@ -127,7 +127,7 @@ contract RandomUsers is TestBase {
             if (!p.isOpen) continue;
             open_++;
             stakes += p.marginUsdc;
-            reserved += vault.maxPayout(p.marginUsdc);
+            reserved += vault.maxPayout(p.marginUsdc, p.profitMultiple);
         }
         assertEq(vault.totalLockedMarginUsdc(), stakes, "locked stakes are those of the open trades");
         assertEq(vault.totalReservedUsdc(), reserved, "what is set aside is the open trades' largest wins");

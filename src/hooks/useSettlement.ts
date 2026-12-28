@@ -52,7 +52,7 @@ export interface Closed {
 }
 
 /** Sends numbers as text, so that none of the signed digits gets lost. */
-async function post<T>(url: string, body: unknown): Promise<T> {
+export async function post<T>(url: string, body: unknown): Promise<T> {
   const data = await fetch(url, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -84,7 +84,21 @@ function lastKnownConfig(): SettlementConfig | null {
   }
 }
 
-const randomNonce = () => hexToBigInt(bytesToHex(crypto.getRandomValues(new Uint8Array(8))));
+export const randomNonce = () => hexToBigInt(bytesToHex(crypto.getRandomValues(new Uint8Array(8))));
+
+/** An open trade as the page shows it, from what the contract returns. */
+export const readPosition = (p: {
+  id: bigint; market: Hex; isLong: boolean; leverage: number; marginUsdc: bigint; sizeUsd: bigint; entryPrice: bigint; exitTime: bigint;
+}): OpenTrade => ({
+  id: p.id.toString(),
+  market: hexToString(p.market, { size: 32 }),
+  isLong: p.isLong,
+  leverage: p.leverage,
+  marginUsdc: fromUnits(p.marginUsdc),
+  sizeUsd: fromUnits(p.sizeUsd),
+  entryPrice: fromUnits(p.entryPrice),
+  exitAt: Number(p.exitTime) * 1000,
+});
 
 /** Trading on the deployed vault. `config` is null until the engine has told which vault that is. */
 export function useSettlement(address: string, privateKey: Hex) {
@@ -143,16 +157,7 @@ export function useSettlement(address: string, privateKey: Hex) {
             return lastPrice ? [[symbol, fromUnits(lastPrice)]] : [];
           })
         ),
-        trades: open.map((p) => ({
-          id: p.id.toString(),
-          market: hexToString(p.market, { size: 32 }),
-          isLong: p.isLong,
-          leverage: p.leverage,
-          marginUsdc: fromUnits(p.marginUsdc),
-          sizeUsd: fromUnits(p.sizeUsd),
-          entryPrice: fromUnits(p.entryPrice),
-          exitAt: Number(p.exitTime) * 1000,
-        })),
+        trades: open.map(readPosition),
       };
     },
   });
@@ -161,7 +166,7 @@ export function useSettlement(address: string, privateKey: Hex) {
   const prices = (!isEngineOffline && status?.pricesAreFresh ? status.prices : account?.prices) ?? NO_PRICES;
 
   const refresh = useCallback(() => {
-    for (const key of ["account", "engineStatus", "vaultState"]) queryClient.invalidateQueries({ queryKey: [key] });
+    for (const key of ["account", "engineStatus", "vaultState", "coins"]) queryClient.invalidateQueries({ queryKey: [key] });
   }, [queryClient]);
 
   /** The chain's time now, in seconds. Device clocks are often off. */
@@ -359,5 +364,7 @@ export function useSettlement(address: string, privateKey: Hex) {
     requestClose,
     forceClose,
     withdraw,
+    chainTime,
+    sendFromWallet,
   };
 }
